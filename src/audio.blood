@@ -1,0 +1,96 @@
+namespace lucravex
+
+fn mux_audio(exe: str,stem: str,mode: u64,v: Video,fps: u64) needs { std.sys.Process,std.sys.Fs } fails { Invalid,std.sys.IoError } {
+    let input="$stem.partial.mkv"
+    let output="$stem.mux.mkv"
+    let tracks: Vec<str> = []
+    if mode%2==1 { tracks.push("$stem.mic.pcm") }
+    if mode>=2 { tracks.push("$stem.system.pcm") }
+    let args: Vec<str> = ["-i","file:$input"]
+    for path in tracks {
+        for a in ["-f","s16le","-ar","48000","-ac","2","-i","file:$path"] { args.push(a.clone()) }
+    }
+    let mix=if mode==3 { "[1:a][2:a]amix=inputs=2," } else { "[1:a]" }
+    let samples=v.frames*48000/fps
+    for a in ["-filter_complex","${mix}apad,atrim=end_sample=${samples}[a]","-map","0:v","-map","[a]","-c:v","copy","-c:a","flac","file:$output"] { args.push(a.clone()) }
+    let child=pipe(exe,args,false)?
+    finish(move child)?
+    require(!std.sys.Fs.exists("$stem.source.mkv")?,"Source exists")?
+    std.sys.Fs.rename(output,"$stem.source.mkv")?
+    std.sys.Fs.remove(input)?
+    for path in tracks { std.sys.Fs.remove(path)? }
+}
+
+// Bound the decoded samples retained by showwavespic. Editing still works without a waveform.
+fn audio_peaks(exe: str,source: str,frames: u64) -> Vec<u8>
+    needs { std.sys.Process } fails { Invalid,std.sys.IoError } {
+    if frames>216000 { return [0u8] }
+    let rate=std.num.clamp(480000000/std.num.max(frames,1u64),1000u64,12000u64)
+    let filter="[0:a:0]aformat=channel_layouts=mono,aresample=$rate,showwavespic=s=128x32:colors=white:scale=sqrt:filter=peak"
+    let reader=pipe(exe,["-protocol_whitelist","file,pipe","-f","matroska","-t","${(frames+59)/60}","-i","file:$source","-filter_complex",filter,"-frames:v","1","-pix_fmt","gray","-f","rawvideo","pipe:1"],true)?
+    let bytes=std.bytes.Bytes.with_capacity(4096)
+    try { read_rgba(mut reader,mut bytes,4096,0)? } catch { e => { reader.abort(); fail e } }
+    finish(move reader)?
+    let levels=Vec.filled(128,0u8)
+    for x in 0..128 {
+        for y in 0..32 { if bytes.view_of()[128*y+x]>0 { levels[x]+=1 } }
+    }
+    levels
+}
+
+// One 60 Hz video tick corresponds to 800 stereo samples at 48 kHz.
+struct Pcm {
+    buf: std.bytes.Bytes=std.bytes.Bytes.with_capacity(131072),
+    block: Vec<u8> = Vec.filled(6400,0u8),offset: u64=0,credit: f64=0.0,
+}
+
+fn audio_reader(exe: str,b: Studio,first: u64) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let seconds=first/60
+    let start=first%60*800
+    let end=start+(b.end-first)*800
+    pipe(exe,["-ss","$seconds","-protocol_whitelist","file,pipe","-f","matroska","-i","file:${b.source}","-map","0:a:0","-af","aresample=48000,apad,atrim=start_sample=${start}:end_sample=${end}","-ac","2","-f","s16le","pipe:1"],true)?
+}
+
+fn sample_count(mut credit: f64,weight: f64) -> u64 {
+    credit+=800.0*weight
+    // Round cumulative sample time, carrying the signed remainder into the next tick.
+    let count=(credit+0.5).to_u64()
+    credit-=count.to_f64()
+    count
+}
+
+fn pcm_tick(mut p: Pcm,mut reader: std.sys.IoChild,weight: f64) -> u64 fails { Invalid,std.sys.IoError } {
+    while p.buf.len()<p.offset+3200 {
+        if p.offset>0 {
+            let extra=p.buf.view_of()[p.offset..p.buf.len()].to_vec()
+            p.buf.clear(); p.buf.push_bytes(extra); p.offset=0
+        }
+        require(reader.read_stdout_within(mut p.buf,10000000000)?>0,"Audio truncated")?
+    }
+    let count=sample_count(mut p.credit,weight)
+    if count==800 { p.block.copy_from_slice(0,p.buf.view_of(),p.offset,3200) }
+    else {
+        for j in 0..count { p.block.copy_from_slice(j*4,p.buf.view_of(),p.offset+j*800/count*4,4) }
+    }
+    p.offset+=3200
+    count
+}
+
+fn audio_frames(mut b: Studio,mut r: ui.app.Runner<u64,Msg>,mut reader: std.sys.IoChild,mut writer: std.sys.IoChild)
+    needs { ui.WindowHost } fails { Invalid,std.sys.IoError } {
+    let p=Pcm {}
+    for i in b.first..b.end {
+        let count=pcm_tick(mut p,mut reader,effective_weight(b,i*1000/60))?
+        if count>0 { writer.write_all(p.block.view_of()[0..count*4])? }
+        if !b.headless && i%30==0 { require(turn(mut b,mut r) && !b.cancel,"Export cancelled")? }
+    }
+}
+
+fn retime_audio(exe: str,path: str,mut b: Studio,mut r: ui.app.Runner<u64,Msg>)
+    needs { ui.WindowHost,std.sys.Process } fails { Invalid,std.sys.IoError } {
+    let reader=audio_reader(exe,b,b.first)?
+    defer reader.abort()
+    let writer=pipe(exe,["-f","s16le","-ar","48000","-ac","2","-i","pipe:0","-c:a","flac","file:$path"],false)?
+    try { audio_frames(mut b,mut r,mut reader,mut writer)? } catch { e => { writer.abort(); fail e } }
+    finish(move writer)?
+}

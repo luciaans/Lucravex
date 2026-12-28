@@ -1,0 +1,45 @@
+namespace lucravex
+
+extern service Windows {
+    fn rec_open(exe: [u8],file: [u8],w: u64,h: u64,fps: u64) -> i32 = "bf_rec_open"
+    fn rec_write(pixels: [u8]) -> i32 = "bf_rec_write"
+    fn rec_close(aborting: i32) -> i32 = "bf_rec_close"
+    fn audio_open(system: i32,path: [u8]) -> i32 = "bf_audio_open"
+    fn audio_tick(first: i32) -> i32 = "bf_audio_tick"
+    fn audio_close() = "bf_audio_close"
+    fn open(window: u64, display: u64, native: i32, mut dims: [i32]) -> i32 = "bf_open"
+    fn frame(mut pixels: [u8], mut event: [i32]) -> i32 = "bf_frame"
+    fn close() = "bf_close"
+}
+
+service Source {
+    fn poll(mut pixels: [u8], mut event: [i32]) -> i32
+}
+
+layer Desktop: Source needs { Windows } {
+    fn poll(mut pixels: [u8], mut event: [i32]) -> i32 {
+        Windows.frame(mut pixels, mut event)
+    }
+}
+
+fn sample(epoch: u64, index: u64, mut pixels: Vec<u8>, mut t: Timeline, zoom: bool) -> bool
+    needs { Source, std.sys.Clock } fails { Invalid } {
+    let due = index*1000000000/60
+    let elapsed = std.sys.Clock.now()-epoch
+    if elapsed < due { std.sys.Clock.sleep(std.time.nanos(due-elapsed)) }
+    let event = [0i32; 3]
+    let status = Source.poll(mut pixels, mut event)
+    // A compositor update can arrive just after the tick. Keep the first input edge.
+    if index>0 {
+        for _ in 0..7 {
+            if status!=0 || event[2]!=0 || std.sys.Clock.now()-epoch>=due+7000000 { break }
+            std.sys.Clock.sleep(std.time.millis(1))
+            status=Source.poll(mut pixels,mut event)
+        }
+    }
+    if status < 0 { fail Invalid { reason: "Capture lost or resized (HRESULT $status)" } }
+    if index>0 || status>0 {
+        observe(mut t, Sample { ms: due/1000000, x: event[0], y: event[1], flags: event[2] }, zoom)
+    }
+    status > 0
+}

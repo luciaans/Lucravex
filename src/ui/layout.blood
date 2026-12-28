@@ -1,0 +1,680 @@
+namespace lucravex
+
+const CRIMSON: u32 = 0xdc1f3a
+const WHITE: u32 = 0xf4f4f5
+const MUTED: u32 = 0xa1a1aa
+const PANEL: u32 = 0x09090d
+const EDGE: u32 = 0x2b2b2e
+const BODY_FACE: u8 = 16u8
+const MEDIUM_FACE: u8 = 17u8
+const TITLE_FACE: u8 = 18u8
+
+fn ink(value: u32) -> ui.Color { ui.Color.from_rgb(value,1.0) }
+
+fn surface(mut v: ui.View<Msg>, bg: u32, radius: f32) -> ui.StyleId {
+    v.style(.{ bg: .Some(ink(bg)), radius, clip_children: true })
+}
+
+fn label(mut v: ui.View<Msg>, key: str, text: str, size: f32, color: u32) {
+    let style=v.style(.{ color: .Some(ink(color)),font: .{ size_pt: std.num.max(size,12.0f32), face: if size>=15.0 { TITLE_FACE } else { BODY_FACE } } })
+    v.text(key,text,style)
+}
+
+fn button(mut v: ui.View<Msg>, key: str, text: str, width: f32, move msg: Msg, active: bool = false, height: f32 = 28.0, radius: f32 = 6.0) {
+    let primary=key=="export" || key=="apply"
+    let style=v.style(.{ bg: .Some(ink(if active && primary { CRIMSON } else if active { 0x414145 } else { 0x252528 })),hover_bg: .Some(ink(if active && primary { 0xff2a4b } else { 0x353539 })),color: .Some(ink(WHITE)),radius,text_align: .Some(.Center),font: .{ size_pt: 12.5,align: .Center,face: if active { TITLE_FACE } else { MEDIUM_FACE } } })
+    v.button_box(key,text,if width==0.0 { .Fill } else { .Fixed(width) },.Fixed(height),style,move msg)
+}
+
+fn ghost_button(mut v: ui.View<Msg>, key: str, text: str, width: f32, move msg: Msg) {
+    let style=v.style(.{ bg: .Some(ui.Color.clear()), hover_bg: .Some(ink(0x262629)), color: .Some(ink(0xcacacf)), radius: 6.0, text_align: .Some(.Center), font: .{ size_pt: 12.5,face: MEDIUM_FACE, align: .Center } })
+    v.button_box(key,text,.Fixed(width),.Fixed(28.0),style,move msg)
+}
+
+priv fn mcp_badge(mut v: ui.View<Msg>, online: bool, editing: bool) {
+    let dot_col = if online && editing { 0x4ade80u32 } else if online { 0x22c55eu32 } else { 0x525260u32 }
+    let lbl = if online && editing { "MCP Editing" } else if online { "MCP Online" } else { "MCP Offline" }
+    let w = if online && editing { 112.0f32 } else { 104.0f32 }
+    let dot_st = v.style(.{ bg: .Some(ink(dot_col)), radius: 3.0 })
+    let txt_st = v.style(.{ color: .Some(ink(MUTED)), font: .{ size_pt: 12.0, face: BODY_FACE } })
+    v.row("mcpStatus",.{ w: .Fixed(w), h: .Fixed(26.0), align: .Center, justify: .Center, gap: 6.0 }) { mut row =>
+        row.row("dot",.{ w: .Fixed(6.0), h: .Fixed(6.0), style: dot_st }) { mut _d => }
+        row.text("lbl",lbl,txt_st)
+    }
+}
+
+fn option(mut v: ui.View<Msg>, index: u64, text: str, value: str, active: bool = false) {
+    v.row("setting$index",.{ h: .Fixed(30.0),align: .Center }) { mut row =>
+        label(mut row,"name",text,12.5,0xd6d6da)
+        row.space()
+        if index==4 || index==6 || index==7 || index==13 || index==19 { switch_control(mut row,index,text,active) }
+        else {
+            button(mut row,"value",value,92.0,.Cycle(index),active)
+        }
+    }
+}
+
+fn swatch(mut v: ui.View<Msg>, index: u64, name: str, from_col: u32, to_col: u32, active: bool) {
+    let tile=v.style(.{ gradient: .Some(.{ from: ink(from_col),to: ink(to_col),vertical: false }),border: .Some(ink(if active { WHITE } else { 0x242430 })),border_w: if active { 2.0 } else { 1.0 },radius: 7.0,clip_children: true })
+    let click=v.style(.{ bg: .Some(ui.Color.clear()),hover_bg: .Some(ui.Color.from_rgb(0xffffff,0.10)),color: .Some(ui.Color.clear()),radius: 7.0 })
+    v.stack("sw$index",.{ w: .Fill,h: .Fixed(38.0),style: tile }) { mut s =>
+        s.button_box("pick",name,.Fill,.Fill,click,.SetTheme(index))
+    }
+}
+
+fn slider_row(mut v: ui.View<Msg>, index: u64, name: str, value_text: str, ratio: f32) {
+    let r=std.num.clamp(ratio,0.0f32,1.0f32)
+    v.row("srow$index",.{ align: .Center,gap: 8.0,h: .Fixed(30.0) }) { mut col =>
+        label(mut col,"n",name,13.0,0xd6d6da)
+        col.space()
+        col.col("dragWrap",.{ w: .Fixed(112.0) }) { mut dw =>
+            dw.canvas("bar",.{ w: 112.0,h: 22.0 }) { mut ctx,_ =>
+                let x=std.num.clamp(r*112.0,5.0f32,107.0f32)
+                ctx.line(.{ x: 0.0,y: 11.0 },.{ x: 112.0,y: 11.0 },.{ width: 3.0,ink: ink(0x414146) })
+                ctx.line(.{ x: 0.0,y: 11.0 },.{ x,y: 11.0 },.{ width: 3.0,ink: ink(CRIMSON) })
+                for i in 0..11 {
+                    let dy=i.to_f32()-5.0
+                    let dx=std.f32.sqrt(30.0-dy*dy)
+                    ctx.line(.{ x: x-dx,y: 11.0+dy },.{ x: x+dx,y: 11.0+dy },.{ width: 1.2,ink: ink(WHITE) })
+                }
+            }
+            dw.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+                if ev.kind==.Cancel { return .None }
+                if ev.kind==.Start { return .Some(.BeginSlider) }
+                .Some(.SetSlider { index, ratio: ev.ratio_x() })
+            })
+        }
+        col.row("readout",.{ w: .Fixed(42.0),justify: .Center }) { mut readout =>
+            label(mut readout,"value",value_text,12.5,WHITE)
+        }
+        ghost_button(mut col,"rst","Reset",56.0,.ResetSlider(index))
+    }
+}
+
+fn three_way(mut v: ui.View<Msg>, key: str, opts: Vec<str>, sel: u64, base_id: u64) {
+    let rail=v.style(.{ bg: .Some(ink(0x0c0c12)),radius: 7.0,border: .Some(ink(0x20202c)),border_w: 1.0 })
+    v.row(key,.{ h: .Fixed(30.0),style: rail,pad: ui.Insets.all(2.0),gap: 2.0 }) { mut r =>
+        for i in 0..3 {
+            let lbl=opts[i].clone()
+            let on=sel==i
+            let st=r.style(.{ bg: .Some(ink(if on { 0x38383c } else { 0x0c0c12 })),hover_bg: .Some(ink(0x303034)),color: .Some(ink(if on { WHITE } else { 0xbcbcc0 })),radius: 5.0,text_align: .Some(.Center),font: .{ size_pt: 12.5,align: .Center,face: MEDIUM_FACE } })
+            let msg=if base_id==0 { Msg.SetRatio(i) } else if base_id==1 { Msg.SetStyle(i) } else { Msg.SetQuality(i) }
+            r.button_box("opt$i",lbl,.Fill,.Fill,st,msg)
+        }
+    }
+}
+
+fn toggle(flag: bool) -> str { if flag { "On" } else { "Off" } }
+
+fn tool_rail(mut v: ui.View<Msg>, b: Studio) {
+    let names=["Canvas","Motion","Zoom","Presets","Labels"]
+    v.row("rail",.{ h: .Fixed(58.0) }) { mut r =>
+        for i in [0u64,1,2,4,3] {
+            let on=b.tab==i
+            let c=ink(if on { 0xff4560 } else { 0xb2b2bd })
+            let st=r.style(.{ bg: .Some(ink(if on { 0x252528 } else { 0x151517 })),hover_bg: .Some(ink(0x29292d)),color: .Some(ui.Color.clear()) })
+            r.stack("tool$i",.{ w: .Fill,h: .Fill,align: .Center,justify: .Center }) { mut s =>
+                s.button_box("btn",names[i],.Fill,.Fill,st,.Tab(i))
+                s.col("title",.{ align: .Center,justify: .Center,pad: .{ bottom: 5.0 } }) { mut t =>
+                    t.canvas("ico",.{ w: 32.0,h: 32.0 }) { mut ctx,_ =>
+                        let pen=ui.canvas.StrokeStyle { width: 1.5,ink: c }
+                        if i==0 {
+                            ctx.line(.{ x: 8.0,y: 9.0 },.{ x: 24.0,y: 9.0 },pen)
+                            ctx.line(.{ x: 8.0,y: 23.0 },.{ x: 24.0,y: 23.0 },pen)
+                            ctx.line(.{ x: 8.0,y: 9.0 },.{ x: 8.0,y: 23.0 },pen)
+                            ctx.line(.{ x: 24.0,y: 9.0 },.{ x: 24.0,y: 23.0 },pen)
+                            ctx.line(.{ x: 11.0,y: 19.0 },.{ x: 15.0,y: 14.0 },pen)
+                            ctx.line(.{ x: 15.0,y: 14.0 },.{ x: 19.0,y: 18.0 },pen)
+                            ctx.line(.{ x: 19.0,y: 18.0 },.{ x: 21.0,y: 16.0 },pen)
+                        } else if i==1 {
+                            ctx.line(.{ x: 11.0,y: 8.0 },.{ x: 11.0,y: 22.0 },pen)
+                            ctx.line(.{ x: 11.0,y: 8.0 },.{ x: 21.0,y: 17.0 },pen)
+                            ctx.line(.{ x: 11.0,y: 22.0 },.{ x: 15.0,y: 18.0 },pen)
+                            ctx.line(.{ x: 15.0,y: 18.0 },.{ x: 21.0,y: 17.0 },pen)
+                        } else if i==2 {
+                            ctx.line(.{ x: 11.0,y: 11.0 },.{ x: 18.0,y: 11.0 },pen)
+                            ctx.line(.{ x: 11.0,y: 18.0 },.{ x: 18.0,y: 18.0 },pen)
+                            ctx.line(.{ x: 11.0,y: 11.0 },.{ x: 11.0,y: 18.0 },pen)
+                            ctx.line(.{ x: 18.0,y: 11.0 },.{ x: 18.0,y: 18.0 },pen)
+                            ctx.line(.{ x: 18.0,y: 18.0 },.{ x: 23.0,y: 23.0 },pen)
+                        } else if i==4 {
+                            ctx.line(.{ x: 9.0,y: 10.0 },.{ x: 23.0,y: 10.0 },pen)
+                            ctx.line(.{ x: 16.0,y: 10.0 },.{ x: 16.0,y: 23.0 },pen)
+                            ctx.line(.{ x: 12.0,y: 23.0 },.{ x: 20.0,y: 23.0 },pen)
+                        } else {
+                            ctx.line(.{ x: 9.0,y: 12.0 },.{ x: 23.0,y: 12.0 },pen)
+                            ctx.line(.{ x: 9.0,y: 20.0 },.{ x: 23.0,y: 20.0 },pen)
+                            ctx.line(.{ x: 13.0,y: 9.0 },.{ x: 13.0,y: 15.0 },.{ width: 2.5,ink: c })
+                            ctx.line(.{ x: 19.0,y: 17.0 },.{ x: 19.0,y: 23.0 },.{ width: 2.5,ink: c })
+                        }
+                    }
+                    label(mut t,"label",names[i],11.0,if on { WHITE } else { 0xb2b2bd })
+                }
+            }
+        }
+    }
+}
+
+fn inspector(mut v: ui.View<Msg>, b: Studio) {
+    let shell=surface(mut v,0x151517,0.0)
+    v.col("inspPad",.{ w: .Fixed(354.0),h: .Fill,style: shell }) { mut wrap =>
+        tool_rail(mut wrap,b)
+        divider(mut wrap,"tabLine")
+        wrap.scroll("inspector${b.tab}",.{ h: .Fill }) { mut s =>
+            let rules=surface(mut s,EDGE,0.0)
+            s.col("settings",.{ gap: 1.0,style: rules }) { mut c =>
+                let card=surface(mut c,0x151517,0.0)
+                let sec=c.style(.{ color: .Some(ink(WHITE)),font: .{ size_pt: 14.0,face: TITLE_FACE } })
+
+                if b.tab==0 {
+                    c.col("aspect",.{ style: card,pad: .{ top: 12.0,bottom: 12.0,left: 18.0,right: 18.0 },gap: 6.0 }) { mut g =>
+                        g.row("ratio",.{ gap: 4.0 }) { mut r =>
+                            let ratios=["16:9","1:1","9:16","4:3"]
+                            for i in 0..4 { button(mut r,"r$i",ratios[i],0.0,.SetRatio(i),b.look.ratio.to_u64()==i,26.0) }
+                        }
+                    }
+                    c.col("bgCard",.{ style: card,pad: .{ top: 12.0,bottom: 12.0,left: 18.0,right: 18.0 },gap: 8.0 }) { mut g =>
+                        g.row("bgHeader",.{ align: .Center }) { mut r =>
+                            r.text("bg","Background",sec)
+                            r.space()
+                            ghost_button(mut r,"rnd","Shuffle",60.0,.RandomTheme)
+                        }
+                        g.row("swR1",.{ gap: 6.0 }) { mut r =>
+                            swatch(mut r,0,"Blood",0xd7163a,0x2a0612,b.look.theme==0)
+                            swatch(mut r,1,"Ember",0xdc203e,0xe07b39,b.look.theme==1)
+                            swatch(mut r,2,"Sunset",0xff3b5c,0x6e1454,b.look.theme==2)
+                            swatch(mut r,3,"Aurora",0xc61c6c,0x1e0a36,b.look.theme==3)
+                        }
+                        g.row("swR2",.{ gap: 6.0 }) { mut r =>
+                            swatch(mut r,4,"Indigo",0x3b2a96,0x0d0b1e,b.look.theme==4)
+                            swatch(mut r,5,"Ocean",0x0e5c82,0x081422,b.look.theme==5)
+                            swatch(mut r,6,"Slate",0x32323e,0x101016,b.look.theme==6)
+                            swatch(mut r,7,"Black",0x0e0e14,0x040406,b.look.theme==7)
+                        }
+                        g.row("wpRow",.{ gap: 6.0 }) { mut r =>
+                            button(mut r,"wp",if b.wallpaper.is_empty() { "Upload wallpaper" } else { "Change wallpaper" },0.0,.Work(.Wallpaper),!b.wallpaper.is_empty(),26.0,6.0)
+                            if !b.wallpaper.is_empty() {
+                                button(mut r,"wpclear","Clear",54.0,.ClearWallpaper,false,26.0,6.0)
+                            }
+                        }
+                    }
+                    c.col("frameCard",.{ style: card,pad: .{ top: 12.0,bottom: 12.0,left: 18.0,right: 18.0 },gap: 8.0 }) { mut g =>
+                        g.text("frame","Frame",sec)
+                        slider_row(mut g,2,"Padding","${b.look.padding}%",b.look.padding.to_f32()/14.0)
+                        slider_row(mut g,3,"Corners","${b.look.radius} px",b.look.radius.to_f32()/32.0)
+                        slider_row(mut g,12,"Inset","${b.look.inset} px",b.look.inset.to_f32()/16.0)
+                        option(mut g,4,"Shadow",toggle(b.look.shadow),b.look.shadow)
+                    }
+                    c.col("cropCard",.{ style: card,pad: .{ top: 12.0,bottom: 12.0,left: 18.0,right: 18.0 },gap: 8.0 }) { mut g =>
+                        g.text("crop","Crop",sec)
+                        let clean=b.look.crop_top==11 && b.look.crop_bottom==5
+                        button(mut g,"cpre","Hide browser & taskbar",0.0,.CropPreset,clean,28.0,6.0)
+                        slider_row(mut g,15,"Crop top","${b.look.crop_top}%",b.look.crop_top.to_f32()/25.0)
+                        slider_row(mut g,16,"Crop bottom","${b.look.crop_bottom}%",b.look.crop_bottom.to_f32()/25.0)
+                        slider_row(mut g,17,"Crop left","${b.look.crop_left}%",b.look.crop_left.to_f32()/25.0)
+                        slider_row(mut g,18,"Crop right","${b.look.crop_right}%",b.look.crop_right.to_f32()/25.0)
+                    }
+                } else if b.tab==1 {
+                    c.col("animCard",.{ style: card,pad: .{ top: 12.0,bottom: 12.0,left: 18.0,right: 18.0 },gap: 8.0 }) { mut g =>
+                        g.text("anim","Animation",sec)
+                        three_way(mut g,"style",["Smooth","Medium","Rapid"],b.look.style.to_u64(),1)
+                        let desc=if b.look.style==0 { "Gentle motion · 1.4s hold" } else if b.look.style==2 { "Quick transitions · 0.85s hold" } else { "Balanced motion · 1.1s hold" }
+                        label(mut g,"desc",desc,11.0,0xadadb4)
+                        option(mut g,19,"Motion blur",toggle(b.look.motion_blur),b.look.motion_blur)
+                    }
+                    if b.effects is .Some(edits) && (!edits.cut_ranges.is_empty() || !edits.speed_ramps.is_empty()) {
+                        c.col("segments",.{ style: card,pad: .{ top: 12.0,bottom: 12.0,left: 18.0,right: 18.0 },gap: 6.0 }) { mut g =>
+                            g.text("header","Timeline segments",sec)
+                            for i in 0..edits.speed_ramps.len() {
+                                let seg=edits.speed_ramps[i]
+                                g.row("speed$i",.{ align: .Center,gap: 4.0 }) { mut r =>
+                                    button(mut r,"seek",precise_time(boundary(seg.start_ms)),0.0,.Scrub(boundary(seg.start_ms).to_f32()/b.video.frames.to_f32()))
+                                    button(mut r,"rate",if seg.from_speed==seg.to_speed { zoom_label(seg.from_speed) } else { "Ramp" },70.0,.Rate(i))
+                                    button(mut r,"remove","×",28.0,.RemoveEdit { kind: 1,index: i })
+                                }
+                            }
+                            for i in 0..edits.cut_ranges.len() {
+                                let seg=edits.cut_ranges[i]
+                                g.row("cut$i",.{ align: .Center,gap: 4.0 }) { mut r =>
+                                    button(mut r,"seek","Cut    ${precise_time(boundary(seg.start_ms))} – ${precise_time(boundary(seg.end_ms))}",0.0,.Scrub(boundary(seg.start_ms).to_f32()/b.video.frames.to_f32()))
+                                    button(mut r,"remove","×",28.0,.RemoveEdit { kind: 0,index: i })
+                                }
+                            }
+                            if edits.cut_ranges.len()>1 { button(mut g,"cc","Clear all cuts",0.0,.ClearCuts) }
+                            if edits.speed_ramps.len()>1 { button(mut g,"cs","Clear all speeds",0.0,.ClearSpeeds) }
+                        }
+                    }
+                    c.col("motionCard",.{ style: card,pad: .{ top: 12.0,bottom: 12.0,left: 18.0,right: 18.0 },gap: 6.0 }) { mut g =>
+                        g.text("motion","Cursor & HUD",sec)
+                        option(mut g,5,"Cursor size",if b.native { "Native" } else { "${b.look.scale}x" })
+                        option(mut g,6,"Click ripple",toggle(b.look.ripple),b.look.ripple)
+                        option(mut g,13,"Hide when idle",toggle(b.look.hide_idle),b.look.hide_idle)
+                        option(mut g,7,"Shortcut HUD",toggle(b.look.hud),b.look.hud)
+                    }
+                } else if b.tab==4 {
+                    c.col("calloutCard",.{ style: card,pad: .{ top: 12.0,bottom: 12.0,left: 18.0,right: 18.0 },gap: 9.0 }) { mut g =>
+                        g.text("co","Text overlay",sec)
+                        let field=g.style(.{ bg: .Some(ink(0x09090d)),color: .Some(ink(WHITE)),border: .Some(ink(EDGE)),border_w: 1.0,radius: 6.0,font: .{ size_pt: 13.0,face: BODY_FACE } })
+                        g.field("draft","Type a label",b.draft,ui.FieldSpec { style: field },|move text| .Draft(move text))
+                        button(mut g,"insert","Add at playhead",0.0,.AddCallout(b.draft.clone()),true,30.0)
+                        label(mut g,"duration","Drag the ends on the Text track to resize.",11.0,MUTED)
+                        g.row("co1",.{ gap: 4.0 }) { mut r =>
+                            button(mut r,"c0","Key step",0.0,.AddCallout("Key step"),false,24.0,5.0)
+                            button(mut r,"c1","Click here",0.0,.AddCallout("Click here"),false,24.0,5.0)
+                        }
+                        g.row("co2",.{ gap: 4.0 }) { mut r =>
+                            button(mut r,"c2","Live preview",0.0,.AddCallout("Live preview"),false,24.0,5.0)
+                            button(mut r,"c3","Export ready",0.0,.AddCallout("Export ready"),false,24.0,5.0)
+                        }
+                        if b.effects is .Some(p) {
+                            for i in 0..p.callouts.len() {
+                                let item=p.callouts[i].clone()
+                                g.row("col$i",.{ gap: 4.0,align: .Center }) { mut r =>
+                                    let n=item.text.floor_char_boundary(std.num.min(19u64,item.text.len()))
+                                    button(mut r,"txt","${precise_time(boundary(item.start_ms))}   ${item.text[0..n]}",0.0,.Scrub(boundary(item.start_ms).to_f32()/b.video.frames.to_f32()))
+                                    button(mut r,"del","×",24.0,.DeleteCallout(i),false,22.0,5.0)
+                                }
+                            }
+                        }
+                    }
+
+                } else if b.tab==2 {
+                    c.col("zoomCard",.{ style: card,pad: .{ top: 12.0,bottom: 12.0,left: 18.0,right: 18.0 },gap: 8.0 }) { mut g =>
+                        g.text("keys","Zoom Keyframes",sec)
+                        g.row("controls",.{ gap: 4.0 }) { mut r =>
+                            button(mut r,"add","+ Add zoom",0.0,.Add,b.timeline.keys.is_empty(),28.0,6.0)
+                            if !b.timeline.keys.is_empty() {
+                                button(mut r,"earlier","‹",28.0,.Shift(false),false,28.0,6.0)
+                                button(mut r,"later","›",28.0,.Shift(true),false,28.0,6.0)
+                                button(mut r,"delete","Del",42.0,.Delete,false,28.0,6.0)
+                            }
+                        }
+                        if b.timeline.keys.is_empty() {
+                            label(mut g,"hint","Add a zoom at the playhead.",12.0,MUTED)
+                        } else {
+                            let sel_k=b.timeline.keys[b.selected]
+                            g.row("strength",.{ align: .Center,gap: 5.0,h: .Fixed(28.0) }) { mut r =>
+                                label(mut r,"amount","Zoom",12.5,0xd6d6da)
+                                r.space()
+                                button(mut r,"less","−",26.0,.Strength(false),false,24.0,6.0)
+                                label(mut r,"factor",zoom_label(sel_k.zoom),12.5,WHITE)
+                                button(mut r,"more","+",26.0,.Strength(true),false,24.0,6.0)
+                            }
+                            g.row("zpresets",.{ gap: 4.0 }) { mut r =>
+                                let zopts=["1.25×","1.5×","2×","2.5×","3×"]
+                                let zvals=[1.25f64,1.5,2.0,2.5,3.0]
+                                for zi in 0..5 {
+                                    let on=std.f64.abs(sel_k.zoom-zvals[zi])<0.06
+                                    button(mut r,"zp$zi",zopts[zi].clone(),0.0,.SetZoomPreset(zi),on,24.0,6.0)
+                                }
+                            }
+                            let extra_ms=if sel_k.last>sel_k.start { sel_k.last-sel_k.start } else { 0u64 }
+                            g.row("zdur",.{ align: .Center,gap: 5.0,h: .Fixed(28.0) }) { mut r =>
+                                label(mut r,"dh","Hold +${extra_ms/1000}.${(extra_ms%1000)/100}s",12.0,0xd6d6da)
+                                r.space()
+                                button(mut r,"dless","−0.5s",66.0,.ZoomDuration(false),false,24.0,6.0)
+                                button(mut r,"dmore","+0.5s",66.0,.ZoomDuration(true),false,24.0,6.0)
+                            }
+                            label(mut g,"focusLbl","Focus point",11.5,0xd6d6da)
+                            g.col("fgrid",.{ gap: 4.0 }) { mut fg =>
+                                fg.row("r0",.{ gap: 4.0 }) { mut r =>
+                                    button(mut r,"tl","Top left",0.0,.Pan { x: 0.2,y: 0.22 },false,24.0,5.0)
+                                    button(mut r,"tc","Top",0.0,.Pan { x: 0.5,y: 0.22 },false,24.0,5.0)
+                                    button(mut r,"tr","Top right",0.0,.Pan { x: 0.8,y: 0.22 },false,24.0,5.0)
+                                }
+                                fg.row("r1",.{ gap: 4.0 }) { mut r =>
+                                    button(mut r,"ml","Left",0.0,.Pan { x: 0.2,y: 0.5 },false,24.0,5.0)
+                                    button(mut r,"mc","Center",0.0,.Pan { x: 0.5,y: 0.5 },false,24.0,5.0)
+                                    button(mut r,"mr","Right",0.0,.Pan { x: 0.8,y: 0.5 },false,24.0,5.0)
+                                }
+                                fg.row("r2",.{ gap: 4.0 }) { mut r =>
+                                    button(mut r,"bl","Bottom left",0.0,.Pan { x: 0.2,y: 0.78 },false,24.0,5.0)
+                                    button(mut r,"bc","Bottom",0.0,.Pan { x: 0.5,y: 0.78 },false,24.0,5.0)
+                                    button(mut r,"br","Bottom right",0.0,.Pan { x: 0.8,y: 0.78 },false,24.0,5.0)
+                                }
+                            }
+                            label(mut g,"pan","Drag the preview to focus or a marker to retime.",10.5,0x9898a6)
+                            for i in 0..b.timeline.keys.len() {
+                                let k=b.timeline.keys[i]
+                                button(mut g,"key$i","${precise_time(boundary(k.start))}     ${zoom_label(k.zoom)}",0.0,.Select(i),b.selected==i,28.0,6.0)
+                            }
+                        }
+                    }
+                } else {
+                    c.col("expCard",.{ style: card,pad: .{ top: 12.0,bottom: 12.0,left: 18.0,right: 18.0 },gap: 8.0 }) { mut g =>
+                        g.text("exp","Export Quality",sec)
+                        let (ow,oh)=canvas_size(b,false)
+                        let fps=if b.gif { 30u64 } else { 60u64 }
+                        label(mut g,"dim","${ow} × ${oh} px    ·    $fps fps",12.0,MUTED)
+                        let quality=["Source","1080p","720p","1440p","4K"]
+                        g.row("qual",.{ gap: 4.0 }) { mut r =>
+                            for i in [0u64,2,1] { button(mut r,"q$i",quality[i],0.0,.SetQuality(i),b.look.quality.to_u64()==i) }
+                        }
+                        g.row("large",.{ gap: 4.0 }) { mut r =>
+                            for i in 3..5 { button(mut r,"q$i",quality[i],0.0,.SetQuality(i),b.look.quality.to_u64()==i) }
+                        }
+                        g.row("fmt",.{ align: .Center }) { mut r =>
+                            label(mut r,"fl","Format",12.5,0xd6d6da)
+                            r.space()
+                            button(mut r,"fbtn",if b.gif { "GIF" } else { "MP4" },72.0,.Cycle(10),false,26.0,6.0)
+                        }
+                    }
+                    c.col("builtCard",.{ style: card,pad: .{ top: 12.0,bottom: 12.0,left: 18.0,right: 18.0 },gap: 6.0 }) { mut g =>
+                        g.text("built","Studio Presets",sec)
+                        button(mut g,"p0","Studio Crimson (16:9)",0.0,.ApplyLook(Look { theme: 0, ratio: 0, padding: 6, radius: 16, inset: 8, style: 0 }),false,28.0,6.0)
+                        button(mut g,"p1","Indigo Minimal (16:9)",0.0,.ApplyLook(Look { theme: 4, ratio: 0, padding: 8, radius: 16, inset: 0, style: 1 }),false,28.0,6.0)
+                        button(mut g,"p2","Social Vertical (9:16)",0.0,.ApplyLook(Look { theme: 2, ratio: 2, padding: 6, radius: 24, inset: 0, style: 2 }),false,28.0,6.0)
+                    }
+                    c.col("savedCard",.{ style: card,pad: .{ top: 12.0,bottom: 12.0,left: 18.0,right: 18.0 },gap: 6.0 }) { mut g =>
+                        g.text("saved","Saved Presets",sec)
+                        button(mut g,"savep","+ Save current look",0.0,.SavePreset,false,28.0,6.0)
+                        for i in 0..b.presets.len() {
+                            let p=b.presets[i]
+                            g.row("pr$i",.{ gap: 4.0 }) { mut r =>
+                                button(mut r,"apply",p.name,0.0,.ApplyLook(p.look),false,26.0,6.0)
+                                button(mut r,"del","×",26.0,.DeletePreset(i),false,26.0,6.0)
+                            }
+                        }
+                    }
+                    c.col("mcpCard",.{ style: card,pad: .{ top: 12.0,bottom: 12.0,left: 18.0,right: 18.0 },gap: 4.0 }) { mut g =>
+                        g.text("mcp","MCP Server",sec)
+                        let mstyle=g.style(.{ color: .Some(ink(0xd6d6da)),font: .{ size_pt: 11.0,face: ui.FACE_MONO } })
+                        g.text("cmd","lucravex.exe mcp",mstyle)
+                        label(mut g,"mhint","Connect any AI CLI via stdio MCP.",11.0,0xadadb4)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn transport_key(mut v: ui.View<Msg>, id: str, dir: f32, paused: bool, move msg: Msg) {
+    let st=v.style(.{ bg: .Some(ui.Color.clear()),hover_bg: .Some(ink(0x303034)),color: .Some(ui.Color.clear()),radius: 5.0 })
+    v.stack(id,.{ w: .Fixed(32.0),h: .Fixed(30.0) }) { mut s =>
+        s.button_box("click",id,.Fill,.Fill,st,move msg)
+        s.canvas("icon",.{ w: 32.0,h: 30.0 }) { mut ctx,_ =>
+            let mid=dir==0.0
+            let d=if mid { 1.0f32 } else { dir }
+            if mid && !paused {
+                for x in [12.0f32,20.0] { ctx.line(.{ x,y: 8.0 },.{ x,y: 22.0 },.{ width: 4.0,ink: ink(WHITE) }) }
+            } else {
+                let scale=if mid { 1.0f32 } else { 0.72f32 }
+                for i in 0..13 {
+                    let x=16.0+(i.to_f32()-5.0)*scale*d
+                    let h=(13.0-i.to_f32())*0.56*scale
+                    ctx.line(.{ x,y: 15.0-h },.{ x,y: 15.0+h },.{ width: 1.2,ink: ink(WHITE) })
+                }
+                if !mid {
+                    let x=16.0+7.0*d
+                    ctx.line(.{ x,y: 9.0 },.{ x,y: 21.0 },.{ width: 2.0,ink: ink(WHITE) })
+                }
+            }
+        }
+    }
+}
+
+fn timeline_bar(mut v: ui.View<Msg>, b: Studio, width: f32) {
+    let panel=surface(mut v,0x141416,0.0)
+    let track_w=std.num.max(200.0f32,width-58.0)
+    v.col("timeline",.{ style: panel, pad: .{ left: 16.0,right: 16.0,top: 9.0,bottom: 10.0 },gap: 6.0 }) { mut col =>
+        col.row("transport",.{ align: .Center,gap: 6.0 }) { mut r =>
+            r.row("trim",.{ w: .Fill,align: .Center,gap: 3.0 }) { mut side =>
+                if b.pending {
+                    label(mut side,"cuts","Cut",12.0,MUTED)
+                    label(mut side,"speed","Speed",12.0,0xff9b78)
+                    label(mut side,"text","Callout",12.0,0xe6e6f0)
+                } else {
+                    ghost_button(mut side,"start","Set in",58.0,.Trim(true))
+                    ghost_button(mut side,"end","Set out",62.0,.Trim(false))
+                    ghost_button(mut side,"cut","Cut 1.5s",78.0,.Cut)
+                    ghost_button(mut side,"speedseg","2×",46.0,.AddSpeed)
+                    ghost_button(mut side,"reset","Reset",58.0,.Reset)
+                }
+            }
+            let tc_hi=r.style(.{ color: .Some(ink(WHITE)),font: .{ size_pt: 13.0,face: ui.FACE_MONO } })
+            let tc_lo=r.style(.{ color: .Some(ink(0xaaaab8)),font: .{ size_pt: 13.0,face: ui.FACE_MONO } })
+            r.text("cur",precise_time(b.at),tc_hi)
+            r.spacer("t1",.Fixed(6.0),.Fixed(1.0))
+            transport_key(mut r,"Previous",-1.0,false,.JumpEdge(false))
+            transport_key(mut r,"Play",0.0,!b.playing,.Play)
+            transport_key(mut r,"Next",1.0,false,.JumpEdge(true))
+            r.spacer("t2",.Fixed(6.0),.Fixed(1.0))
+            r.text("tot",precise_time(b.video.frames),tc_lo)
+            r.row("actions",.{ w: .Fill,align: .Center,gap: 3.0 }) { mut side =>
+                side.space()
+                button(mut side,"spd",speed_label(b.look.speed),50.0,.Cycle(14),b.look.speed!=1,26.0,6.0)
+                if b.has_audio {
+                    button(mut side,"mute",if b.muted { "Unmute" } else { "Mute" },76.0,.Mute,b.muted,26.0,6.0)
+                }
+    
+                if !b.pending {
+                    button(mut side,"snap","Snap",54.0,.Snap,b.snap,26.0,6.0)
+                    button(mut side,"qzoom","+ Zoom",82.0,.Add,false,26.0,6.0)
+                }
+            }
+        }
+        col.row("ruler",.{ pad: .{ left: 58.0 } }) { mut ruler =>
+            for i in 0..=8 {
+                if i>0 { ruler.space() }
+                let tick=i*b.video.frames/8
+                let tick_label=if b.video.frames<480 { "${tick*1000/60} ms" } else { timecode(tick+30) }
+                label(mut ruler,"tick$i",tick_label,10.0,0x9a9aa8)
+            }
+        }
+        let left=b.first.to_f32()/std.num.max(1u64,b.video.frames).to_f32()
+        let right=b.end.to_f32()/std.num.max(1u64,b.video.frames).to_f32()
+        col.row("lanes",.{ align: .Center,gap: 4.0 }) { mut lanes =>
+            lanes.col("gutter",.{ w: .Fixed(54.0),h: .Fixed(108.0),pad: .{ top: 9.0 } }) { mut gut =>
+                for i in 0..4 {
+                    let labels=["Video","Zoom","Speed","Text"]
+                    gut.row("lane$i",.{ h: .Fixed(if i==0 { 30.0 } else { 22.0 }),align: .Center }) { mut line =>
+                        label(mut line,"name",labels[i],12.5,0xcdcdd2)
+                    }
+                }
+            }
+            lanes.col("trackWrap",.{ w: .Fixed(track_w) }) { mut tw =>
+                tw.canvas("track",.{ w: track_w,h: 108.0 }) { mut ctx,_ =>
+                    let unit=track_w/std.num.max(1u64,b.video.frames).to_f32()
+                    for i in 0..=48 {
+                        let x=track_w*i.to_f32()/48.0
+                        ctx.line(.{ x,y: 0.0 },.{ x,y: if i%6==0 { 7.0 } else { 3.0 } },.{ ink: ink(0x555563),width: 1.0 })
+                    }
+                    for y in [50.0f32,72.0,94.0] {
+                        ctx.line(.{ x: 0.0,y },.{ x: track_w,y },.{ ink: ink(0x222225),width: 18.0 })
+                    }
+                    ctx.line(.{ x: 0.0,y: 24.0 },.{ x: track_w,y: 24.0 },.{ ink: ink(0x29292c),width: 26.0 })
+                    let l=b.first.to_f32()*unit
+                    let r=b.end.to_f32()*unit
+                    ctx.line(.{ x: l,y: 24.0 },.{ x: r,y: 24.0 },.{ ink: ink(0x622132),width: 26.0 })
+                    if b.peaks.len()==128 {
+                        for i in 0..128 {
+                            let x=(i.to_f32()+0.5)*track_w/128.0
+                            let amp=std.num.max(0.6f32,b.peaks[i].to_f32()*0.34)
+                            ctx.line(.{ x,y: 24.0-amp },.{ x,y: 24.0+amp },.{ ink: ink(if x<l || x>r { 0x555560 } else { 0xff97aa }),width: track_w/180.0 })
+                        }
+                    }
+                    let scale=unit*0.06
+                    if b.effects is .Some(p) {
+                        for cut in p.cut_ranges {
+                            ctx.line(.{ x: cut.start_ms.to_f32()*scale,y: 24.0 },.{ x: cut.end_ms.to_f32()*scale,y: 24.0 },.{ ink: ink(0x0b0b10),width: 26.0 })
+                        }
+                        for lane in 0..2 {
+                            let n=if lane==0 { p.speed_ramps.len() } else { p.callouts.len() }
+                            let y=if lane==0 { 72.0f32 } else { 94.0 }
+                            for i in 0..n {
+                                let a=scale*if lane==0 { p.speed_ramps[i].start_ms.to_f32() } else { p.callouts[i].start_ms.to_f32() }
+                                let z=scale*if lane==0 { p.speed_ramps[i].end_ms.to_f32() } else { p.callouts[i].end_ms.to_f32() }
+                                ctx.line(.{ x: a,y },.{ x: z,y },.{ ink: ink(if lane==0 { 0x93551d } else { 0x6246a2 }),width: 16.0 })
+                                if z-a>14.0 {
+                                    for x in [a+3.0,z-3.0] {
+                                        ctx.line(.{ x,y: y-4.0 },.{ x,y: y+4.0 },.{ ink: glass(0xffffff,0.72),width: 1.5 })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for x in [l,r] {
+                        let pos=std.num.clamp(x,3.0f32,track_w-3.0)
+                        ctx.line(.{ x: pos,y: 10.0 },.{ x: pos,y: 38.0 },.{ ink: ink(0xff687d),width: 6.0 })
+                        ctx.line(.{ x: pos,y: 17.0 },.{ x: pos,y: 31.0 },.{ ink: ink(0x230916),width: 1.5 })
+                    }
+                    let hold_ms=if b.look.style==0 { 1400.0f32 } else if b.look.style==2 { 850.0f32 } else { 1100.0f32 }
+                    for i in 0..b.timeline.keys.len() {
+                        let k=b.timeline.keys[i]
+                        let x=k.start.to_f32()*0.06*unit
+                        let color=ink(if i==b.selected { WHITE } else { 0xadc1ff })
+                        let end=std.num.min(track_w,std.num.max(x+16.0,(k.last.to_f32()+hold_ms)*0.06*unit))
+                        ctx.line(.{ x,y: 50.0 },.{ x: end,y: 50.0 },.{ width: 17.0,ink: ink(if i==b.selected { 0x4264b3 } else { 0x263e74 }) })
+                        for dx in [-4.5f32,4.5f32] {
+                            ctx.line(.{ x,y: 45.5 },.{ x: x+dx,y: 50.0 },.{ width: 2.5,ink: color })
+                            ctx.line(.{ x,y: 54.5 },.{ x: x+dx,y: 50.0 },.{ width: 2.5,ink: color })
+                        }
+                    }
+                    let px=std.num.clamp(b.at.to_f32()*unit,2.0f32,track_w-2.0)
+                    ctx.line(.{ x: px-4.0,y: 4.0 },.{ x: px+4.0,y: 4.0 },.{ width: 7.0,ink: ink(0xff2a4d) })
+                    ctx.line(.{ x: px,y: 5.0 },.{ x: px,y: 107.0 },.{ width: 2.0,ink: ink(0xff2a4d) })
+                }
+                tw.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+                    if ev.kind==.Cancel { return .Some(.Handle(0)) }
+                    let x=ev.start_x-ev.rect.x
+                    if b.pending { return .Some(.Scrub(ev.ratio_x())) }
+                    if ev.kind==.Start {
+                        if segment_hit(b,x/ev.rect.w,ev.start_y-ev.rect.y,ev.rect.w) is .Some(hit) { return .Some(move hit) }
+                        if std.f32.abs(ev.start_y-ev.rect.y-50.0)<12.0 {
+                            let closest=10.0f32
+                            let match_index=b.timeline.keys.len()
+                            for i in 0..b.timeline.keys.len() {
+                                let px=b.timeline.keys[i].start.to_f32()*0.06*ev.rect.w/b.video.frames.to_f32()
+                                let distance=std.f32.abs(x-px)
+                                if distance<closest { closest=distance; match_index=i }
+                            }
+                            if match_index<b.timeline.keys.len() { return .Some(.Grab(match_index)) }
+                        }
+                        if ev.start_y-ev.rect.y<40.0 && std.f32.abs(x-left*ev.rect.w)<7.0 { return .Some(.Handle(1)) }
+                        if ev.start_y-ev.rect.y<40.0 && std.f32.abs(x-right*ev.rect.w)<7.0 { return .Some(.Handle(2)) }
+                        return .Some(.Scrub(drag_ratio(b,ev.ratio_x(),ev.rect.w)))
+                    }
+                    if b.edge>=3 {
+                        if b.edge==3 && ev.kind==.End && std.f32.abs(ev.dx)<2.0 { return .Some(.Handle(0)) }
+                        return .Some(.Drop { at: drag_ratio(b,ev.ratio_x(),ev.rect.w),done: ev.kind==.End })
+                    }
+                    if ev.kind==.End && b.edge>0 { return .Some(.FinishTrim(drag_ratio(b,ev.ratio_x(),ev.rect.w))) }
+                    .Some(.Seek(drag_ratio(b,ev.ratio_x(),ev.rect.w)))
+                })
+            }
+        }
+    }
+}
+
+fn draw(_id: u64,b: Studio,mut v: ui.View<Msg>) {
+    let width=std.num.max(900.0f32,v.width())
+    let height=std.num.max(610.0f32,v.height())
+    let on_home=b.home && b.busy==.None
+    let setup=!on_home && (b.end==0 || b.setup || b.busy==.Record)
+    let base=surface(mut v,0x141416,0.0)
+    v.col("studio",.{ h: .Fill,style: base }) { mut page =>
+        if !on_home && !setup && !b.pending {
+            page.key(.Char { ch: 115u32 },.{ ctrl: true },Msg.Work(.Save))
+            page.key(.Char { ch: 122u32 },.{ ctrl: true },Msg.History(false))
+            page.key(.Char { ch: 121u32 },.{ ctrl: true },Msg.History(true))
+            page.key(.Space,.{},Msg.Play)
+            page.key(.Left,.{},Msg.Step(false))
+            page.key(.Right,.{},Msg.Step(true))
+        }
+        page.key(.Escape,.{},Msg.Collapse)
+        page.row("header",.{ align: .Center,gap: 6.0,h: .Fixed(52.0),pad: .{ left: 20.0,right: 20.0 } }) { mut row =>
+            if !on_home && !setup && b.busy==.None && !b.pending {
+                ghost_button(mut row,"home","Home",54.0,.Home)
+                ghost_button(mut row,"new","Record",60.0,.Setup)
+                ghost_button(mut row,"open","Open",52.0,.Work(.Open))
+                ghost_button(mut row,"save","Save",50.0,.Work(.Save))
+                if !b.undo.is_empty() { ghost_button(mut row,"undoEdit","Undo",50.0,.History(false)) }
+                if !b.redo.is_empty() { ghost_button(mut row,"redoEdit","Redo",48.0,.History(true)) }
+            }
+            row.space()
+            if !on_home && !setup && !b.note.is_empty() {
+                label(mut row,"notice",b.note[0..b.note.floor_char_boundary(std.num.min(if width<1060.0 { 16u64 } else { 32u64 },b.note.len()))],12.0,WHITE)
+            } else if !on_home && !setup {
+                let name=media_name(b.path) ?? "Untitled"
+                let n=name.floor_char_boundary(std.num.min(name.len(),if width<1060.0 { 12u64 } else { 26u64 }))
+                let fstyle=row.style(.{ color: .Some(ink(0xd6d6da)),font: .{ size_pt: 13.0,face: MEDIUM_FACE } })
+                row.text("filename",name[0..n],fstyle)
+            }
+            row.space()
+            if b.pending {
+                label(mut row,"review","Director preview",12.5,MUTED)
+                ghost_button(mut row,"discard","Discard",72.0,.Restore)
+                button(mut row,"apply","Apply",78.0,.Apply,true,28.0,6.0)
+            } else if b.busy==.Director {
+                button(mut row,"stop-ai","Stop Director",118.0,.Stop,false,28.0,6.0)
+            } else if b.busy==.None {
+                if on_home {
+                    mcp_badge(mut row,b.mcp_online,b.sync_flash>0)
+                    if b.end>0 { button(mut row,"resume","Back to editor",126.0,.Resume,false,32.0,7.0) }
+                } else if setup {
+                    mcp_badge(mut row,b.mcp_online,b.sync_flash>0)
+                    ghost_button(mut row,"home","Home",56.0,.Home)
+                    if b.end>0 { ghost_button(mut row,"new","Back to editor",104.0,.Setup) }
+                    ghost_button(mut row,"open","Open project",96.0,.Work(.Open))
+                } else {
+                    if b.before.end>0 { ghost_button(mut row,"undo","Undo AI",68.0,.Restore) }
+                    if width>=1100.0 { mcp_badge(mut row,b.mcp_online,b.sync_flash>0) }
+                    button(mut row,"format",if b.gif { "GIF" } else { "MP4" },50.0,.Cycle(10),false,28.0,6.0)
+                    button(mut row,"export","Export",82.0,.Work(.Export),true,28.0,6.0)
+                }
+            } else if b.busy==.Export {
+                label(mut row,"progress",if setup { "Saving   ${b.progress}%" } else { "Exporting   ${b.progress}%" },13.0,WHITE)
+                button(mut row,"cancel","Cancel",82.0,.Stop,false,28.0,6.0)
+            } else { label(mut row,"rec","REC",15.0,0xff3654) }
+        }
+        divider(mut page,"rule")
+        if on_home { home_view(mut page,b,width,height) }
+        else if setup { recorder(mut page,b,width,height) }
+        else {
+            page.row("main",.{ h: .Fill }) { mut row =>
+                let stage=surface(mut row,0x0a0a0c,0.0)
+                row.stack("stage",.{ w: .Fill,h: .Fill,style: stage,align: .Center,justify: .Center }) { mut stack =>
+                    let ratio=if b.look.ratio==0 { 16.0f32/9.0 } else if b.look.ratio==1 { 1.0 } else if b.look.ratio==3 { 4.0/3.0 } else { 9.0/16.0 }
+                    let w=std.num.min(width-394.0,(height-284.0)*ratio)
+                    let ar_lbl=if b.look.ratio==0 { "Wide 16:9" } else if b.look.ratio==1 { "Square 1:1" } else if b.look.ratio==3 { "Classic 4:3" } else { "Portrait 9:16" }
+                    let (ow,oh)=canvas_size(b,false)
+                    stack.col("screen",.{ h: .Fill,align: .Center,justify: .Center,pad: .{ bottom: 8.0 } }) { mut screen =>
+                        screen.row("subbar",.{ w: .Fixed(std.num.max(w,320.0f32)),h: .Fixed(30.0),align: .Center,pad: .{ bottom: 4.0 } }) { mut sb =>
+                            ghost_button(mut sb,"ar",ar_lbl,94.0,.Cycle(1))
+                            sb.space()
+                            ghost_button(mut sb,"grid",if b.grid { "Grid on" } else { "Grid" },58.0,.Grid)
+                            ghost_button(mut sb,"pq","${ow} × ${oh}",102.0,.Tab(3))
+                        }
+                        if !b.frame.is_none() {
+                            let vframe=screen.style(.{ bg: .Some(ink(0x000000)),border: .Some(ink(0x1a1a22)),border_w: 1.0,radius: 8.0,clip_children: true })
+                            screen.stack("vframe",.{ w: .Fixed(w),h: .Fixed(w/ratio),style: vframe }) { mut vf =>
+                                vf.image("video",.{ w,h: w/ratio },b.frame)
+                                if b.grid {
+                                    vf.canvas("thirds",.{ w,h: w/ratio }) { mut ctx,_ =>
+                                        for step in [1.0f32,2.0] {
+                                            let x=w*step/3.0
+                                            let y=x/ratio
+                                            for offset in [0.0f32,1.0] {
+                                                let line=ui.canvas.StrokeStyle { width: 1.0,ink: glass(if offset==0.0 { 0 } else { 0xffffff },0.42) }
+                                                ctx.line(.{ x: x+offset,y: 0.0 },.{ x: x+offset,y: w/ratio },line)
+                                                ctx.line(.{ x: 0.0,y: y+offset },.{ x: w,y: y+offset },line)
+                                            }
+                                        }
+                                    }
+                                }
+                                if !b.timeline.keys.is_empty() {
+                                    vf.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+                                        if ev.kind==.End && (std.f32.abs(ev.dx)>2.0 || std.f32.abs(ev.dy)>2.0) { .Some(.Pan { x: ev.ratio_x(),y: ev.ratio_y() }) } else { .None }
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+                inspector(mut row,b)
+            }
+            divider(mut page,"bottom")
+            timeline_bar(mut page,b,width-32.0)
+        }
+    }
+}

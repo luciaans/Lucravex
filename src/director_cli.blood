@@ -1,0 +1,106 @@
+namespace lucravex
+
+@derive(std.Json,Copy)
+struct Click { at_ms: u64,x: f64,y: f64 }
+@derive(std.Json)
+struct Brief {
+    version: u64=1,prompt: str,effort: str,max_operations: u64,duration_ms: u64,selection: Span,
+    clicks: Vec<Click> = [],idle: Vec<Span> = [],asset_ids: Vec<u64> = [],
+    instruction: str="Return exactly one JSON object. All five keys required. trim: null or {start_ms,end_ms}. cut_ranges: [{start_ms,end_ms}]. zoom_keyframes: [{at_ms,x,y,zoom}]. speed_ramps: [{start_ms,end_ms,from_speed,to_speed}]. callouts: [{start_ms,end_ms,text}]. Empty arrays allowed. All times integer source milliseconds inside selection and trim. Each list sorted, non-overlapping. Never place other edits inside cuts. x,y normalized 0..1, zoom 1..3, speed 0.5..3, plain labels up to 64 UTF8 bytes. Keep at least one frame. Higher effort permits more cuts and zooms. No markdown or commentary.",
+}
+
+fn brief(b: Studio) -> Brief {
+    let effort=if b.dock.effort==0 { "low" } else if b.dock.effort==1 { "medium" } else { "max" }
+    let q=Brief { prompt: std.text.join(b.dock.lines,"\n"),effort,max_operations: budget(b.dock.effort),duration_ms: b.video.frames*1000/60,selection: Span { start_ms: b.first*1000/60,end_ms: b.end*1000/60 } }
+    for e in b.timeline.events {
+        if e.flags%4!=0 && e.x>=0 && e.y>=0 {
+            q.clicks.push(Click { at_ms: e.ms,x: e.x.to_f64()/b.video.w.to_f64(),y: e.y.to_f64()/b.video.h.to_f64() })
+        }
+    }
+    for g in b.timeline.idle { q.idle.push(Span { start_ms: g.start,end_ms: g.end }) }
+    for i in 0..b.dock.images.len() { q.asset_ids.push(i+1) }
+    move q
+}
+
+service Director {
+    fn start(id: u64,request: str) -> bool
+    fn poll(mut out: [u8],expired: bool) -> i32
+    fn close()
+}
+
+layer LocalCLI: Director needs { StudioHost } {
+    fn start(id: u64,request: str) -> bool { StudioHost.ai_start(id,request)!=0 }
+    fn poll(mut out: [u8],expired: bool) -> i32 { StudioHost.ai_poll(mut out,if expired { 1 } else { 0 }) }
+    fn close() { StudioHost.ai_close() }
+}
+
+fn direct(id: u64,mut b: Studio,mut r: ui.app.Runner<u64,Msg>)
+    needs { Director,std.sys.Clock,ui.WindowHost } fails { Invalid } {
+    let q=brief(b)
+    let request=std.json.encode(q)
+    require(request.len()<=262144,"Event summary exceeds 256 KiB")?
+    require(Director.start(id,request),"Cannot start selected CLI")?
+    defer Director.close()
+    let start=std.sys.Clock.now()
+    let bytes=Vec.filled(65536,0u8)
+    loop {
+        if !b.headless { require(turn(mut b,mut r) && !b.cancel,"Director cancelled")? }
+        let expired=std.sys.Clock.now()-start>=120000000000
+        let n=Director.poll(mut bytes,expired)
+        require(n!=-3,"CLI connection failed. Check provider endpoint.")?
+        require(n!=-4,"Provider unavailable (503). Retry later.")?
+        require(n!=-5,"Sign in using the selected CLI.")?
+        require(n!=-6,"Provider rate limit. Retry later.")?
+        require(n!=-7,"CLI options unsupported. Check CLI version.")?
+        require(n!=-9,"Model unavailable. Check providers.ini.")?
+        require(!expired,"CLI timed out (120s). Check provider connection.")?
+        require(n!=-2,"Response exceeds 64 KiB")?
+        require(n>=0,"CLI failed. Check login, version and model.")?
+        if n>0 {
+            let raw=std.text.from_utf8_slice(bytes.view_of()[0..n.to_u64()]) ?? fail Invalid { reason: "Invalid UTF-8 response" }
+            let p=proposal(raw,q.selection.start_ms,q.selection.end_ms,b.dock.effort)?
+            stage_revision(mut b,move p)
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(16))
+    }
+}
+
+fn edit_cli(args: Vec<str>) needs { Director,std.sys.Clock,ui.WindowHost,StudioHost,std.sys.Fs,std.sys.Process,std.sys.Env }
+    fails { Invalid,std.sys.IoError,sql.Error } {
+    require(args.len()>=2 && args[1].ends_with(".bf") && std.sys.Fs.exists(args[1])?,"Expected an existing .bf project")?
+    let b=Studio { headless: true }
+    let id=5u64
+    let file=""
+    let i=2u64
+    while i<args.len() {
+        require(i+1<args.len(),"Missing edit argument")?
+        let value=args[i+1].clone()
+        match args[i] {
+            "--ai" => id=match value { "claude"=>0,"opencode"=>1,"codex"=>2,"gemini"=>3,"ollama"=>4,_=>5 },
+            "--effort" => b.dock.effort=match value { "low"=>0,"medium"=>1,"max"=>2,_=>fail Invalid { reason: "Use low, medium or max" } },
+            "--prompt" => b.dock.lines=[value.clone()],
+            "--out" => file=value.clone(),
+            _ => fail Invalid { reason: "Unknown edit option" },
+        }
+        i+=2
+    }
+    require(id<5 && !b.dock.lines[0].trim().is_empty(),"Expected --ai PROVIDER --prompt TEXT")?
+    b.gif=file.ends_with(".gif")
+    require((b.gif || file.ends_with(".mp4")) && !std.sys.Fs.exists(file)?,"Expected --out with new .mp4 or .gif name")?
+    let exe=ffmpeg()?
+    {
+        // The SQLite layer enables WAL even when we only issue SELECTs.
+        let tmp=std.r#test.TempDir.with_prefix("lucravex-edit")?
+        defer tmp.close_quiet()
+        let snapshot=tmp.join("snapshot.bf")?
+        let _=std.sys.Fs.copy_file(args[1],snapshot)?
+        let wal="${args[1]}-wal"
+        if std.sys.Fs.exists(wal)? { let _=std.sys.Fs.copy_file(wal,"$snapshot-wal")? }
+        provide { sql.sqlite.Open(snapshot,.{}) } { load_project(mut b,args[1])? }
+    }
+    let r=ui.app.Runner.open_headless<u64,Msg>()
+    defer r.close()
+    direct(id,mut b,mut r)?
+    movie(exe,file,mut b,mut r)?
+}

@@ -1,0 +1,54 @@
+namespace lucravex
+
+struct Dock {
+    expanded: bool = false, lines: Vec<str> = [""], images: Vec<ui.ImageId> = [],
+    release: ui.ImageId = ui.ImageId.none(),
+    modal: u64 = 6, menu: bool = false, ids: Vec<u64> = [], providers: Vec<str> = [], provider: u64 = 0,
+    effort: u64 = 1, amount: f32 = 0.0, velocity: f32 = 0.0,
+    tab: f32 = 0.0, pill: f32 = 120.0, tick: u64 = 0,
+}
+
+fn provider_name(d: Dock) -> str {
+    if d.providers.is_empty() { "No CLI" } else { d.providers[d.provider].clone() }
+}
+
+fn animate_dock(mut d: Dock, now: u64) {
+    let dt=std.num.min(32u64,now-d.tick).to_f32()/1000.0
+    d.tick=now
+    let goal=if d.expanded { 1.0f32 } else { 0.0 }
+    d.velocity+=((goal-d.amount)*340.0-d.velocity*24.0)*dt
+    d.amount+=d.velocity*dt
+    if std.f32.abs(goal-d.amount)<0.001 && std.f32.abs(d.velocity)<0.01 { d.amount=goal; d.velocity=0.0 }
+    let tab=if d.images.is_empty() { 0.0f32 } else { 68.0 }
+    d.tab+=(tab-d.tab)*dt*15.0
+    d.pill+=(46.0+provider_name(d).len().to_f32()*6.8-d.pill)*dt*16.0
+}
+
+fn dock_message(mut b: Studio, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match msg {
+        .Expand(id) => { b.dock.expanded=true; cmds.focus(id) },
+        .Collapse => {
+            b.sources=false
+            if b.dock.modal<6 { b.dock.modal=6 }
+            else if b.dock.menu { b.dock.menu=false }
+            else if b.dock.images.is_empty() && std.text.join(b.dock.lines,"").is_empty() {
+                b.dock.expanded=false; b.dock.lines=[""]
+            }
+        },
+        .Text { index,value } => { if index<b.dock.lines.len() { b.dock.lines[index]=value.clone() } },
+        .Line(id) => { b.dock.lines.push(""); cmds.focus(id) },
+        .Menu => b.dock.menu=!b.dock.menu,
+        .Provider(index) => { b.dock.provider=index; b.dock.menu=false },
+        .Effort => b.dock.effort=(b.dock.effort+1)%3,
+        .Preview(index) => b.dock.modal=index,
+        .Remove(index) => { b.dock.release=b.dock.images.remove(index) ?? return; b.dock.modal=6 },
+        .Send => {
+            if b.end==0 { return }
+            else if b.dock.providers.is_empty() { b.note="Install an AI CLI and restart Lucravex" }
+            else if !std.text.join(b.dock.lines,"").trim().is_empty() || !b.dock.images.is_empty() {
+                b.job=.Director; b.playing=false; b.dock.menu=false; b.note="Waiting for AI Director"
+            }
+        },
+        _ => {},
+    }
+}

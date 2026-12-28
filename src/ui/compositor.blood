@@ -1,0 +1,176 @@
+namespace lucravex
+
+struct Composition {
+    canvas: Video, inner: Video, timeline: Timeline, motion: Motion = Motion {},
+    restore: bool=true, background: Vec<u8>, pixels: Vec<u8>, picture: Vec<u8>, prev_picture: Vec<u8>, has_prev: bool = false, bytes: std.bytes.Bytes,
+    look: Look, native: bool, rounded: Vec<u64>,
+}
+
+fn crop_rect(v: Video, look: Look) -> (u64, u64, u64, u64) {
+    let cx=v.w*look.crop_left.to_u64()/100
+    let cy=v.h*look.crop_top.to_u64()/100
+    let sum_x=std.num.min(80u64,look.crop_left.to_u64()+look.crop_right.to_u64())
+    let sum_y=std.num.min(80u64,look.crop_top.to_u64()+look.crop_bottom.to_u64())
+    let cw=std.num.min(v.w-cx,std.num.max(16u64,v.w-v.w*sum_x/100))
+    let ch=std.num.min(v.h-cy,std.num.max(16u64,v.h-v.h*sum_y/100))
+    (cx,cy,cw,ch)
+}
+
+fn canvas_size(b: Studio,preview: bool) -> (u64,u64) {
+    let v=b.video
+    let look=b.look
+    let (_,_,cw,ch)=crop_rect(v,look)
+    let source_side=std.num.max(32u64,std.num.max(cw,ch)/2*2)
+    let side=if preview { 768u64 } else if look.quality==1 { 1920u64 } else if look.quality==2 { 1280u64 } else if look.quality==3 { 2560u64 } else if look.quality==4 { 3840u64 } else { source_side }
+    let short_16_9=side*9/32*2
+    let short_4_3=side*3/8*2
+    let w=if look.ratio==2 { short_16_9 } else { side }
+    let h=if look.ratio==0 { short_16_9 } else if look.ratio==3 { short_4_3 } else { side }
+    (w,h)
+}
+
+fn composition(b: Studio, preview: bool) -> Composition needs { StudioHost } {
+    let v=b.video
+    let look=b.look
+    let (cx,cy,cw,ch)=crop_rect(v,look)
+    let (w,h)=canvas_size(b,preview)
+    let side=std.num.max(w,h)
+    let scale=std.num.min(w.to_f64()/cw.to_f64(),h.to_f64()/ch.to_f64())*(1.0-look.padding.to_f64()/50.0)
+    let iw=std.num.max(1u64,(cw.to_f64()*scale).to_u64())
+    let ih=std.num.max(1u64,(ch.to_f64()*scale).to_u64())
+    let left=(w-iw)/2
+    let top=(h-ih)/2
+    let bg=Vec.filled(w*h*4,255u8)
+    let radius=std.num.min(std.num.min(iw,ih)/2,look.radius.to_u64()*side/1280)
+    let rounded=Vec.filled(ih,0u64)
+    for y in 0..radius {
+        let dy=radius-y
+        let cut=radius-std.f64.sqrt((radius*radius-dy*dy).to_f64()).to_u64()
+        rounded[y]=cut; rounded[ih-y-1]=cut
+    }
+    let bezel=look.inset.to_u64()*side/1280
+    let (r0,g0,b0,r1,g1,b1)=if look.theme==0 {
+        (215u64,22u64,58u64,42u64,6u64,18u64)
+    } else if look.theme==1 {
+        (220u64,32u64,62u64,224u64,123u64,57u64)
+    } else if look.theme==2 {
+        (255u64,59u64,92u64,110u64,20u64,84u64)
+    } else if look.theme==3 {
+        (198u64,28u64,108u64,30u64,10u64,54u64)
+    } else if look.theme==4 {
+        (59u64,42u64,150u64,13u64,11u64,30u64)
+    } else if look.theme==5 {
+        (14u64,92u64,130u64,8u64,20u64,34u64)
+    } else if look.theme==6 {
+        (50u64,50u64,62u64,16u64,16u64,22u64)
+    } else {
+        (10u64,10u64,14u64,4u64,4u64,6u64)
+    }
+    let wp=if !b.wallpaper.is_empty() { Vec.filled(512u64*512u64*4u64,0u8) } else { [] }
+    let has_wp=!b.wallpaper.is_empty() && StudioHost.bitmap(b.wallpaper,mut wp,512)!=0
+    for y in 0..h {
+        for x in 0..w {
+            let at=(y*w+x)*4
+            let a=(x*100/w+y*100/h)/2
+            let dx=if x<left { left-x } else { x-std.num.min(x,left+iw) }
+            let dy=if y<top+6 { top+6-y } else { y-std.num.min(y,top+ih+6) }
+            let shade=if look.shadow { 45+std.num.min(55u64,(dx+dy)*1800/side) } else { 100u64 }
+            let in_bezel=bezel>0 && x+bezel>=left && x<left+iw+bezel && y+bezel>=top && y<top+ih+bezel
+            if in_bezel {
+                let rim=x+bezel==left || x+1==left+iw+bezel || y+bezel==top || y+1==top+ih+bezel
+                let c=if rim { 46u8 } else { 20u8 }
+                bg[at]=c; bg[at+1]=c; bg[at+2]=if rim { 58u8 } else { 28u8 }
+            } else if has_wp {
+                let wx=x*512/w
+                let wy=y*512/h
+                let wat=(wy*512+wx)*4
+                bg[at]=(wp[wat].to_u64()*shade/100).to_u8()
+                bg[at+1]=(wp[wat+1].to_u64()*shade/100).to_u8()
+                bg[at+2]=(wp[wat+2].to_u64()*shade/100).to_u8()
+            } else {
+                bg[at]=((r0*(100-a)+r1*a)/100*shade/100).to_u8()
+                bg[at+1]=((g0*(100-a)+g1*a)/100*shade/100).to_u8()
+                bg[at+2]=((b0*(100-a)+b1*a)/100*shade/100).to_u8()
+            }
+        }
+    }
+    let t=Timeline {}
+    let cx_i=cx.to_i32()
+    let cy_i=cy.to_i32()
+    let cw_i=cw.to_i32()
+    let ch_i=ch.to_i32()
+    for e in b.timeline.events {
+        let outside=e.x<cx_i || e.y<cy_i || e.x>=cx_i+cw_i || e.y>=cy_i+ch_i
+        let x=if outside { -1i32 } else { (std.num.clamp(e.x-cx_i,0i32,cw_i).to_f64()*scale).to_i32() }
+        let y=if outside { -1i32 } else { (std.num.clamp(e.y-cy_i,0i32,ch_i).to_f64()*scale).to_i32() }
+        t.events.push(Sample { ms: e.ms,x,y,flags: e.flags })
+    }
+    for k in b.timeline.keys {
+        let kx=std.num.clamp(k.x-cx.to_f64(),0.0,cw.to_f64())*scale
+        let ky=std.num.clamp(k.y-cy.to_f64(),0.0,ch.to_f64())*scale
+        t.keys.push(Focus { start: k.start,last: k.last,x: kx,y: ky,zoom: k.zoom })
+    }
+    let inner=Video { w: iw,h: ih,frames: v.frames }
+    let motion=Motion {}
+    let from=if preview { b.at } else { b.first }
+    for i in from-std.num.min(from,240u64)..from { update(inner,t,i*1000/60,mut motion,look) }
+    Composition { canvas: Video { w,h,frames: v.frames },inner,timeline: move t,motion: move motion,
+        background: move bg,pixels: Vec.filled(w*h*4,0u8),picture: Vec.filled(iw*ih*4,0u8),prev_picture: Vec.filled(iw*ih*4,0u8),
+        bytes: std.bytes.Bytes.with_capacity(iw*ih*4+65536),look,native: b.native,rounded: move rounded }
+}
+
+fn decode_frame(mut c: Composition, mut reader: std.sys.IoChild, index: u64, present: bool = true) needs { StudioHost } fails { Invalid,std.sys.IoError } {
+    let v=c.inner
+    let n=v.w*v.h*4
+    while c.bytes.len()<n {
+        let count=reader.read_stdout_within(mut c.bytes,10000000000)?
+        require(count>0,"Cannot decode source frame $index")?
+    }
+    if present {
+        render(v,c.timeline,index,c.native,mut c.motion,c.bytes.view_of(),mut c.picture,c.look)
+        if c.look.motion_blur {
+            let moving=std.f64.abs(c.motion.zoom.velocity)>0.12 || std.f64.abs(c.motion.left.velocity)>30.0 || std.f64.abs(c.motion.top.velocity)>30.0
+            if moving && c.has_prev {
+                for i in 0..v.w*v.h {
+                    let p=i*4
+                    c.picture[p]=((c.picture[p].to_u64()*65+c.prev_picture[p].to_u64()*35)/100).to_u8()
+                    c.picture[p+1]=((c.picture[p+1].to_u64()*65+c.prev_picture[p+1].to_u64()*35)/100).to_u8()
+                    c.picture[p+2]=((c.picture[p+2].to_u64()*65+c.prev_picture[p+2].to_u64()*35)/100).to_u8()
+                }
+            }
+            c.prev_picture.copy_from_slice(0,c.picture,0,n)
+            c.has_prev=true
+        }
+    }
+    else { update(v,c.timeline,index*1000/60,mut c.motion) }
+    let extra=c.bytes.view_of()[n..c.bytes.len()].to_vec()
+    c.bytes.clear()
+    c.bytes.push_bytes(extra)
+    if !present { return }
+    let w=c.canvas.w
+    let h=c.canvas.h
+    // The picture overwrites its entire mask. Only overlays can touch the margins.
+    if c.restore {
+        c.pixels.copy_from_slice(0,c.background,0,w*h*4)
+        c.restore=false
+    }
+    for y in 0..v.h {
+        let offset=c.rounded[y]
+        let to=((y+(h-v.h)/2)*w+(w-v.w)/2+offset)*4
+        c.pixels.copy_from_slice(to,c.picture,(y*v.w+offset)*4,(v.w-2*offset)*4)
+    }
+    if c.look.hud {
+        let ms=index*1000/60
+        let i=c.motion.event
+        while i>0 {
+            i-=1
+            let e=c.timeline.events[i]
+            if ms-e.ms>1200 { break }
+            if e.flags>=4 {
+                c.restore=true
+                StudioHost.hud(mut c.pixels,w,h,e.flags,ms-e.ms,"")
+                break
+            }
+        }
+    }
+}

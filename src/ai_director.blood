@@ -1,0 +1,128 @@
+namespace lucravex
+
+@derive(std.Json,Copy)
+@std.Json(deny_unknown_fields)
+struct Span { start_ms: u64,end_ms: u64 }
+@derive(std.Json,Copy)
+@std.Json(deny_unknown_fields)
+struct Zoom { at_ms: u64,x: f64,y: f64,zoom: f64 }
+@derive(std.Json,Copy)
+@std.Json(deny_unknown_fields)
+struct Ramp { start_ms: u64,end_ms: u64,from_speed: f64,to_speed: f64 }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct Callout { start_ms: u64,end_ms: u64,text: str }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct Proposal {
+    trim: Option<Span>,cut_ranges: Vec<Span>,zoom_keyframes: Vec<Zoom>,
+    speed_ramps: Vec<Ramp>,callouts: Vec<Callout>,
+}
+struct Revision {
+    first: u64=0,end: u64=0,keys: Vec<Focus> = [],effects: Option<Proposal> = .None,
+}
+
+fn boundary(ms: u64) -> u64 { (ms*60+999)/1000 }
+
+fn unique_fields(value: std.json.Value,root: bool) -> bool {
+    match value {
+        .Object { keys,values } => {
+            if keys.len()>5 || (root && keys.len()!=5) { return false }
+            for i in 0..keys.len() {
+                for j in 0..i { if keys[i]==keys[j] { return false } }
+                if !unique_fields(values[i],false) { return false }
+            }
+        },
+        .List(items) => {
+            if items.len()>96 { return false }
+            for i in 0..items.len() { if !unique_fields(items[i],false) { return false } }
+        },
+        _ => {},
+    }
+    true
+}
+
+fn kept(p: Proposal,a: u64,z: u64) -> bool {
+    for cut in p.cut_ranges { if a<cut.end_ms && z>cut.start_ms { return false } }
+    true
+}
+
+fn budget(effort: u64) -> u64 { if effort==0 { 12 } else if effort==1 { 36 } else { 96 } }
+
+fn validate_proposal(p: Proposal,lo: u64,hi: u64,effort: u64) fails { Invalid } {
+    let trim=p.trim ?? Span { start_ms: lo,end_ms: hi }
+    let a=trim.start_ms
+    let z=trim.end_ms
+    require(a>=lo && z<=hi && a<z && boundary(a)<boundary(z),"Invalid trim")?
+    require(p.cut_ranges.len()+p.zoom_keyframes.len()+p.speed_ramps.len()+p.callouts.len()<=budget(effort),"Too many AI operations")?
+    let next=a
+    let left=boundary(z)-boundary(a)
+    for c in p.cut_ranges {
+        require(c.start_ms>=next && c.start_ms<c.end_ms && c.end_ms<=z && boundary(c.start_ms)<boundary(c.end_ms),"Invalid cut")?
+        left-=boundary(c.end_ms)-boundary(c.start_ms)
+        next=c.end_ms
+    }
+    require(left>0,"Cuts remove entire video")?
+    next=a
+    for k in p.zoom_keyframes {
+        require(k.at_ms>=next && k.at_ms<z && k.x>=0.0 && k.x<=1.0 && k.y>=0.0 && k.y<=1.0 && k.zoom>=1.0 && k.zoom<=3.0 && kept(p,k.at_ms,k.at_ms+1),"Invalid zoom")?
+        next=k.at_ms+1
+    }
+    next=a
+    for r in p.speed_ramps {
+        require(r.start_ms>=next && r.start_ms<r.end_ms && r.end_ms<=z && r.from_speed>=0.5 && r.from_speed<=3.0 && r.to_speed>=0.5 && r.to_speed<=3.0 && kept(p,r.start_ms,r.end_ms),"Invalid speed ramp")?
+        next=r.end_ms
+    }
+    next=a
+    for c in p.callouts {
+        require(c.start_ms>=next && c.start_ms<c.end_ms && c.end_ms<=z && !c.text.trim().is_empty() && c.text.len()<=64 && kept(p,c.start_ms,c.end_ms),"Invalid callout")?
+        for byte in std.bytes.of_str(c.text) { require(byte>=32 && byte!=127,"Invalid label")? }
+        next=c.end_ms
+    }
+}
+
+fn proposal(text: str,lo: u64,hi: u64,effort: u64) -> Proposal fails { Invalid } {
+    require(text.len()<=65536,"Response exceeds 64 KiB")?
+    let value=std.json.Value.parse(text) ?? fail Invalid { reason: "Expected one JSON object" }
+    require(unique_fields(value,true),"Missing or duplicate JSON fields")?
+    let p=std.json.decode<Proposal>(text) ?? fail Invalid { reason: "Invalid Director schema" }
+    validate_proposal(p,lo,hi,effort)?
+    move p
+}
+
+fn stage_revision(mut b: Studio,move p: Proposal) {
+    b.before=Revision { first: b.first,end: b.end,keys: b.timeline.keys.clone(),effects: b.effects.clone() }
+    if p.trim is .Some(t) { b.first=boundary(t.start_ms); b.end=boundary(t.end_ms) }
+    if !p.zoom_keyframes.is_empty() {
+        b.timeline.keys=[]
+        for k in p.zoom_keyframes {
+            b.timeline.keys.push(Focus { start: k.at_ms,last: k.at_ms,x: k.x*b.video.w.to_f64(),y: k.y*b.video.h.to_f64(),zoom: k.zoom })
+        }
+    }
+    b.effects=.Some(move p)
+    b.pending=true; b.selected=0; b.at=b.first; b.seek=true; b.playing=false
+    if b.effects is .Some(e) {
+        b.note="${e.cut_ranges.len()} cuts    ${e.zoom_keyframes.len()} zooms    ${e.speed_ramps.len()} ramps    ${e.callouts.len()} labels"
+    }
+}
+
+fn restore_revision(mut b: Studio) {
+    if b.before.end==0 { return }
+    b.first=b.before.first; b.end=b.before.end
+    b.timeline.keys=b.before.keys.clone(); b.effects=b.before.effects.clone()
+    b.before=Revision {}; b.pending=false; b.selected=0; b.at=b.first
+    b.seek=true; b.playing=false; b.note="Original edit restored"
+}
+
+fn frame_weight(effects: Option<Proposal>,ms: u64) -> f64 {
+    if effects is .Some(p) {
+        if !kept(p,ms,ms+1) { return 0.0 }
+        for r in p.speed_ramps {
+            if ms>=r.start_ms && ms<r.end_ms {
+                let t=(ms-r.start_ms).to_f64()/(r.end_ms-r.start_ms).to_f64()
+                return 1.0/(r.from_speed+(r.to_speed-r.from_speed)*t)
+            }
+        }
+    }
+    1.0
+}

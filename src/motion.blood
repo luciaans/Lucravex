@@ -1,0 +1,181 @@
+namespace lucravex
+
+@derive(Copy)
+struct Axis { pos: f64 = 0.0, velocity: f64 = 0.0 }
+
+// Exact critically damped spring step at a fixed 60 Hz.
+fn spring(mut axis: Axis, target: f64, omega: f64) {
+    let x = axis.pos-target
+    let c = axis.velocity+omega*x
+    let decay = std.f64.exp(-omega/60.0)
+    axis.pos = target+(x+c/60.0)*decay
+    axis.velocity = (axis.velocity-omega*c/60.0)*decay
+}
+
+struct Motion {
+    axes: Vec<i32> = [], gpu: bool=true,
+    zoom: Axis = Axis { pos: 1.0 }, left: Axis = Axis {}, top: Axis = Axis {},
+    x: Axis = Axis {}, y: Axis = Axis {}, visible: bool = false,
+    event: u64 = 0, key: u64 = 0, clicks: u64 = 0,
+    last_move: u64 = 0, last_x: i32 = -1, last_y: i32 = -1,
+}
+
+fn update(v: Video, t: Timeline, ms: u64, mut m: Motion, look: Look = Look {}) {
+    while m.event<t.events.len() && t.events[m.event].ms<=ms {
+        let e = t.events[m.event]
+        if !m.visible {
+            m.x = Axis { pos: e.x.to_f64() }
+            m.y = Axis { pos: e.y.to_f64() }
+        }
+        if e.x>=0 && e.y>=0 && (e.flags!=0 || m.last_x<0 || e.x-m.last_x>2 || m.last_x-e.x>2 || e.y-m.last_y>2 || m.last_y-e.y>2) {
+            m.last_move = e.ms
+            m.last_x = e.x
+            m.last_y = e.y
+        }
+        m.visible = e.x>=0 && e.y>=0
+        m.event += 1
+    }
+    let z_omega = if look.style==0 { 7.5 } else if look.style==2 { 18.0 } else { 12.0 }
+    let c_omega = if look.style==0 { 28.0 } else if look.style==2 { 78.0 } else { 52.0 }
+    let hold = if look.style==0 { 1400u64 } else if look.style==2 { 850u64 } else { 1100u64 }
+    if m.visible {
+        let e = t.events[m.event-1]
+        spring(mut m.x,e.x.to_f64(),c_omega)
+        spring(mut m.y,e.y.to_f64(),c_omega)
+    }
+    while m.clicks<m.event && ms-t.events[m.clicks].ms>400 { m.clicks += 1 }
+    while m.key<t.keys.len() && t.keys[m.key].start<=ms { m.key += 1 }
+    let z: f64 = 1.0
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    if m.key>0 {
+        let k = t.keys[m.key-1]
+        if ms<=k.last+hold {
+            z = k.zoom
+            x = std.num.clamp(k.x-v.w.to_f64()/(2.0*z),0.0,v.w.to_f64()*(1.0-1.0/z))
+            y = std.num.clamp(k.y-v.h.to_f64()/(2.0*z),0.0,v.h.to_f64()*(1.0-1.0/z))
+        }
+    }
+    spring(mut m.zoom,z,z_omega)
+    spring(mut m.left,x,z_omega)
+    spring(mut m.top,y,z_omega)
+}
+
+fn paint(v: Video, mut pixels: Vec<u8>, x: i64, y: i64, red: u8, green: u8, blue: u8) {
+    if x<0 || y<0 || x>=v.w.to_i64() || y>=v.h.to_i64() { return }
+    let at = (y.to_u64()*v.w+x.to_u64())*4
+    pixels[at] = red
+    pixels[at+1] = green
+    pixels[at+2] = blue
+}
+
+fn cursor(v: Video, mut pixels: Vec<u8>, x: i64, y: i64, scale: i64) {
+    for j in 0i64..26*scale {
+        for i in 0i64..18*scale {
+            let a = i/scale
+            let b = j/scale
+            if a<=b && (b<=16 || a<=22-b || (a>=b/2-2 && a<=b/2+2)) {
+                if a==0 || a==b || (b==16 && a>10) || (b>16 && (a==22-b || a==b/2-2 || a==b/2+2)) {
+                    paint(v,mut pixels,x+i,y+j,10,10,12)
+                } else { paint(v,mut pixels,x+i,y+j,244,244,245) }
+            }
+        }
+    }
+}
+
+fn zoom_cpu(v: Video,axes: [i32],src: [u8],mut pixels: Vec<u8>) {
+    for y in 0..v.h {
+        let base=y*v.w*4
+        if y>0 && axes[v.w+y]==axes[v.w+y-1] {
+            pixels.copy_within(base,base-v.w*4,v.w*4)
+            continue
+        }
+        let row=axes[v.w+y].to_u64()*v.w
+        for x in 0..v.w {
+            let from=(row+axes[x].to_u64())*4
+            let at=base+x*4
+            for c in 0..4 { pixels[at+c]=src[from+c] }
+        }
+    }
+}
+
+fn zoom_bilinear(v: Video, left: f64, top: f64, z: f64, src: [u8], mut pixels: Vec<u8>) {
+    let max_x = (v.w - 1).to_f64()
+    let max_y = (v.h - 1).to_f64()
+    for y in 0..v.h {
+        let sy = std.num.clamp(top + y.to_f64() / z, 0.0, max_y)
+        let y0 = sy.to_u64()
+        let y1 = std.num.min(y0 + 1, v.h - 1)
+        let fy = ((sy - y0.to_f64()) * 256.0).to_u64()
+        let iy = 256 - fy
+        let row0 = y0 * v.w
+        let row1 = y1 * v.w
+        let base = y * v.w * 4
+        for x in 0..v.w {
+            let sx = std.num.clamp(left + x.to_f64() / z, 0.0, max_x)
+            let x0 = sx.to_u64()
+            let x1 = std.num.min(x0 + 1, v.w - 1)
+            let fx = ((sx - x0.to_f64()) * 256.0).to_u64()
+            let ix = 256 - fx
+            let p00 = (row0 + x0) * 4
+            let p10 = (row0 + x1) * 4
+            let p01 = (row1 + x0) * 4
+            let p11 = (row1 + x1) * 4
+            let w00 = ix * iy
+            let w10 = fx * iy
+            let w01 = ix * fy
+            let w11 = fx * fy
+            let at = base + x * 4
+            for c in 0..3 {
+                let val = src[p00+c].to_u64()*w00 + src[p10+c].to_u64()*w10 + src[p01+c].to_u64()*w01 + src[p11+c].to_u64()*w11
+                pixels[at+c] = ((val + 32768) >> 16).to_u8()
+            }
+            pixels[at+3] = 255
+        }
+    }
+}
+
+fn render(v: Video, t: Timeline, frame: u64, native: bool, mut m: Motion, src: [u8], mut pixels: Vec<u8>, look: Look = Look {}) needs { StudioHost } {
+    let ms = frame*1000/60
+    update(v,t,ms,mut m,look)
+    let z = std.num.clamp(m.zoom.pos,1.0,3.0)
+    let left = std.num.clamp(m.left.pos,0.0,v.w.to_f64()*(1.0-1.0/z))
+    let top = std.num.clamp(m.top.pos,0.0,v.h.to_f64()*(1.0-1.0/z))
+    if z<1.00001 { pixels.copy_from_slice(0,src,0,v.w*v.h*4) }
+    else {
+        if m.gpu && v.w*v.h>=400000 {
+            if m.axes.len()!=v.w+v.h { m.axes=Vec.filled(v.w+v.h,0i32) }
+            for x in 0..v.w { m.axes[x]=(left+x.to_f64()/z).to_i32() }
+            for y in 0..v.h { m.axes[v.w+y]=(top+y.to_f64()/z).to_i32() }
+            m.gpu=StudioHost.gpu_zoom(v.w,v.h,src,m.axes,mut pixels)!=0
+        }
+        if !m.gpu || v.w*v.h<400000 {
+            if look.style==2 {
+                if m.axes.len()!=v.w+v.h { m.axes=Vec.filled(v.w+v.h,0i32) }
+                for x in 0..v.w { m.axes[x]=(left+x.to_f64()/z).to_i32() }
+                for y in 0..v.h { m.axes[v.w+y]=(top+y.to_f64()/z).to_i32() }
+                zoom_cpu(v,m.axes,src,mut pixels)
+            } else {
+                zoom_bilinear(v,left,top,z,src,mut pixels)
+            }
+        }
+    }
+    for i in m.clicks..m.event {
+        let e = t.events[i]
+        if !look.ripple || (e.flags & 3)==0 { continue }
+        let x = ((e.x.to_f64()-left)*z).to_i64()
+        let y = ((e.y.to_f64()-top)*z).to_i64()
+        let r = 6+(ms-e.ms).to_i64()/10
+        for b in -r..=r {
+            for a in -r..=r {
+                let d = a*a+b*b
+                if d<=r*r && d>=(r-3)*(r-3) { paint(v,mut pixels,x+a,y+b,220,31,58) }
+            }
+        }
+    }
+    let show_cursor = !native && m.visible && (!look.hide_idle || ms <= m.last_move + 2000)
+    if show_cursor {
+        cursor(v,mut pixels,((m.x.pos-left)*z).to_i64(),((m.y.pos-top)*z).to_i64(),look.scale.to_i64())
+    }
+}
+

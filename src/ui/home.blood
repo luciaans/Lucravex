@@ -1,0 +1,293 @@
+namespace lucravex
+
+struct CardCopy {
+    title: str,
+    subtitle: str,
+    footer: str,
+}
+
+fn glass(value: u32, alpha: f32) -> ui.Color { ui.Color.from_rgb(value, alpha) }
+
+fn recent_path() -> str needs { std.sys.Env } {
+    let dir = std.os.env("LOCALAPPDATA") ?? ""
+    if dir.is_empty() { return "" }
+    "$dir\\Lucravex\\recent.json"
+}
+
+fn load_recent() -> Vec<RecentProject> needs { std.sys.Env, std.sys.Fs } {
+    let path = recent_path()
+    if path.is_empty() { return [] }
+    try {
+        if !std.sys.Fs.exists(path)? { return [] }
+        let bytes = std.sys.Fs.read(path)?
+        let text = std.text.from_utf8_slice(bytes.view_of()) ?? return []
+        let items = std.json.decode<Vec<RecentProject>>(text) ?? return []
+        let out: Vec<RecentProject> = []
+        for item in items {
+            if std.sys.Fs.exists(item.path)? {
+                out.push(item.clone())
+                if out.len() >= 8 { break }
+            }
+        }
+        out
+    } catch { std.sys.IoError { .. } => [] }
+}
+
+fn save_recent(items: Vec<RecentProject>) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let path = recent_path()
+    if path.is_empty() { return false }
+    try {
+        let json = std.json.encode(items)
+        std.sys.write_text(path, json)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+fn remember_project(mut b: Studio) needs { std.sys.Env, std.sys.Fs } {
+    if b.path.is_empty() { return }
+    let entry = RecentProject {
+        name: media_name(b.path) ?? b.path.clone(),
+        path: b.path.clone(),
+        w: b.video.w,
+        h: b.video.h,
+        frames: b.video.frames,
+    }
+    let next: Vec<RecentProject> = [move entry]
+    for item in b.recent {
+        if item.path != b.path && next.len() < 8 {
+            next.push(item.clone())
+        }
+    }
+    b.recent = move next
+    let _ = save_recent(b.recent)
+}
+
+fn presets_path() -> str needs { std.sys.Env } {
+    let dir = std.os.env("LOCALAPPDATA") ?? ""
+    if dir.is_empty() { return "" }
+    "$dir\\Lucravex\\presets.json"
+}
+
+fn load_presets() -> Vec<LookPreset> needs { std.sys.Env, std.sys.Fs } {
+    let path = presets_path()
+    if path.is_empty() { return [] }
+    try {
+        if !std.sys.Fs.exists(path)? { return [] }
+        let bytes = std.sys.Fs.read(path)?
+        let text = std.text.from_utf8_slice(bytes.view_of()) ?? return []
+        std.json.decode<Vec<LookPreset>>(text) ?? []
+    } catch { std.sys.IoError { .. } => [] }
+}
+
+fn save_presets(items: Vec<LookPreset>) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let path = presets_path()
+    if path.is_empty() { return false }
+    try {
+        let json = std.json.encode(items)
+        std.sys.write_text(path, json)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+fn home_card(
+    mut v: ui.View<Msg>,
+    key: str,
+    copy: CardCopy,
+    art: ui.ImageId,
+    move msg: Msg,
+) {
+    let card_style = v.style(.{
+        bg: .Some(ink(0x000000)),
+        radius: 14.0,
+        border: .Some(ink(EDGE)),
+        border_w: 1.0,
+        clip_children: true,
+    })
+    let hover_style = v.style(.{
+        bg: .Some(glass(0x000000, 0.0)),
+        hover_bg: .Some(glass(0xffffff, 0.08)),
+        radius: 14.0,
+        color: .Some(ui.Color.clear()),
+    })
+    let foot_style = v.style(.{ color: .Some(ink(0xc5c5cb)), font: .{ size_pt: 12.0, face: MEDIUM_FACE } })
+    v.stack(key, .{ w: .Fill, h: .Fixed(175.0), style: card_style }) { mut s =>
+        s.col("artWrap", .{ h: .Fill, align: .End, justify: .End }) { mut aw =>
+            aw.image("art", .{ w: 148.0, h: 148.0 }, art)
+        }
+        s.button_box("btn", copy.title, .Fill, .Fill, hover_style, move msg)
+        s.col("body", .{ h: .Fill, pad: ui.Insets.all(18.0), gap: 4.0 }) { mut col =>
+            col.row("top", .{ align: .Center }) { mut top =>
+                label(mut top, "t", copy.title, 17.0, WHITE)
+                top.space()
+                top.canvas("arrow", .{ w: 16.0, h: 16.0 }) { mut ctx,_ =>
+                    let pen=ui.canvas.StrokeStyle { width: 1.5,ink: ink(0xc5c5cb) }
+                    ctx.line(.{ x: 3.0,y: 13.0 },.{ x: 13.0,y: 3.0 },pen)
+                    ctx.line(.{ x: 3.0,y: 3.0 },.{ x: 13.0,y: 3.0 },pen)
+                    ctx.line(.{ x: 13.0,y: 3.0 },.{ x: 13.0,y: 13.0 },pen)
+                }
+            }
+            label(mut col, "s", copy.subtitle[0..copy.subtitle.floor_char_boundary(std.num.min(28u64,copy.subtitle.len()))], 13.0, 0xb9b9c3)
+            col.space()
+            col.row("foot", .{ align: .Center, gap: 7.0 }) { mut br =>
+                let dot = surface(mut br, CRIMSON, 3.0)
+                br.row("dot", .{ w: .Fixed(6.0), h: .Fixed(6.0), style: dot }) { mut _d => }
+                br.text("f", copy.footer, foot_style)
+            }
+        }
+    }
+}
+
+fn recent_row(mut v: ui.View<Msg>, index: u64, item: RecentProject) {
+    let style = v.style(.{
+        bg: .Some(ink(0x1a1a1e)),
+        hover_bg: .Some(ink(0x222227)),
+        radius: 10.0,
+        border: .Some(ink(EDGE)),
+        border_w: 1.0,
+        color: .Some(ui.Color.clear()),
+    })
+    let short_path = if item.path.len() > 56 {
+        "…${item.path[item.path.floor_char_boundary(item.path.len()-54)..item.path.len()]}"
+    } else {
+        item.path.clone()
+    }
+    let meta = if item.w > 0 && item.frames > 0 {
+        "${item.w}×${item.h} · ${timecode(item.frames)}"
+    } else {
+        ".bf project"
+    }
+    let meta_style = v.style(.{ color: .Some(ink(0xb2b2bc)), font: .{ size_pt: 12.0, face: BODY_FACE } })
+    v.stack("recent$index", .{ h: .Fixed(58.0) }) { mut s =>
+        s.button_box("open", item.name, .Fill, .Fill, style, .OpenRecent(index))
+        s.row("content", .{ h: .Fill, align: .Center, pad: .{ left: 16.0, right: 16.0 }, gap: 12.0 }) { mut row =>
+            row.col("info", .{ gap: 3.0 }) { mut info =>
+                label(mut info, "name", item.name[0..item.name.floor_char_boundary(std.num.min(54u64,item.name.len()))], 15.0, WHITE)
+                label(mut info, "path", short_path, 12.5, 0xaaaab4)
+            }
+            row.space()
+            row.text("meta", meta, meta_style)
+            button(mut row, "cta", "Open", 72.0, .OpenRecent(index), false, 30.0, 7.0)
+        }
+    }
+}
+
+fn home_view(mut v: ui.View<Msg>, b: Studio, width: f32, _height: f32) {
+    let max_w = std.num.min(980.0f32, std.num.max(680.0f32, width - 64.0))
+    let side_pad = std.num.max(24.0f32, (width - max_w) / 2.0)
+    let cursor_mode = if b.os_cursor { "System" } else { "Custom" }
+    let audio_label = if b.audio == 0 {
+        "Off"
+    } else if b.audio == 1 {
+        "Mic"
+    } else if b.audio == 2 {
+        "System"
+    } else {
+        "Mic + Sys"
+    }
+
+    v.scroll("home", .{ h: .Fill }) { mut sc =>
+        sc.col("inner", .{ pad: .{ left: side_pad, right: side_pad, top: 24.0, bottom: 28.0 }, gap: 22.0 }) { mut col =>
+            let hero_style = col.style(.{
+                bg: .Some(ink(0x000000)),
+                radius: 16.0,
+                border: .Some(ink(0x1a1a22)),
+                border_w: 1.0,
+                clip_children: true,
+            })
+            col.stack("hero", .{ w: .Fixed(max_w), h: .Fixed(186.0), style: hero_style }) { mut hero =>
+                hero.row("artWrap", .{ h: .Fill, align: .Center }) { mut aw =>
+                    aw.image("art", .{ w: 390.0, h: 390.0 }, b.hero_art)
+                }
+                hero.row("fg", .{ h: .Fill, align: .Center, pad: .{ left: 32.0, right: 36.0 } }) { mut fg =>
+                    fg.space()
+                    fg.col("copy", .{ w: .Fixed(390.0), gap: 8.0 }) { mut copy =>
+                        let h1=copy.style(.{ color: .Some(ink(WHITE)),font: .{ size_pt: 28.0,face: TITLE_FACE } })
+                        copy.text("title","Recording studio",h1)
+                        label(mut copy,"config","Settings for your next recording",14.0,0xb9b9c5)
+                        copy.spacer("gap",.Fill,.Fixed(8.0))
+                        copy.row("actions",.{ gap: 8.0 }) { mut a =>
+                            button(mut a,"fps","${b.fps} fps",76.0,.Cycle(8),false,34.0,8.0)
+                            button(mut a,"cursor","$cursor_mode cursor",120.0,.Cycle(9),false,34.0,8.0)
+                            button(mut a,"audio","Audio · $audio_label",134.0,.Cycle(11),b.audio>0,34.0,8.0)
+                        }
+                    }
+                }
+            }
+
+            col.row("cards", .{ gap: 14.0 }) { mut row =>
+                home_card(
+                    mut row,
+                    "c1",
+                    CardCopy {
+                        title: "New recording",
+                        subtitle: "Capture a screen or window",
+                        footer: "${b.fps} fps · Auto-zoom",
+                    },
+                    b.home_art,
+                    .GoRecord,
+                )
+                home_card(
+                    mut row,
+                    "c2",
+                    CardCopy {
+                        title: "Open or import",
+                        subtitle: "Choose a project or video",
+                        footer: ".bf · MP4 / MKV / MOV",
+                    },
+                    b.card2_art,
+                    .Work(.Open),
+                )
+                if b.end > 0 {
+                    let active_name = media_name(b.path) ?? "Active project"
+                    home_card(
+                        mut row,
+                        "c3",
+                        CardCopy {
+                            title: "Continue editing",
+                            subtitle: active_name,
+                            footer: "Active session",
+                        },
+                        b.card3_art,
+                        .Resume,
+                    )
+                } else if !b.recent.is_empty() {
+                    home_card(
+                        mut row,
+                        "c3",
+                        CardCopy {
+                            title: "Last project",
+                            subtitle: b.recent[0].name.clone(),
+                            footer: "${b.recent[0].w}×${b.recent[0].h} · ${timecode(b.recent[0].frames)}",
+                        },
+                        b.card3_art,
+                        .OpenRecent(0),
+                    )
+                }
+            }
+
+            let cnt_style = col.style(.{ color: .Some(ink(0xbdbdc5)), font: .{ size_pt: 13.0, face: MEDIUM_FACE } })
+            col.row("recentHeader", .{ align: .Center, gap: 10.0 }) { mut row =>
+                label(mut row, "title", "Recent projects", 17.0, WHITE)
+                row.text("count", "${b.recent.len()}", cnt_style)
+                row.space()
+                if !b.recent.is_empty() {
+                    button(mut row, "clear", "Clear list", 84.0, .ClearRecent, false, 30.0, 6.0)
+                }
+            }
+
+            if b.recent.is_empty() {
+                label(mut col, "empty", "No recent projects yet", 13.0, MUTED)
+            } else {
+                col.col("recentList", .{ gap: 8.0 }) { mut list =>
+                    for i in 0..b.recent.len() {
+                        recent_row(mut list, i, b.recent[i])
+                    }
+                }
+            }
+
+            if b.note != "" {
+                label(mut col, "note", b.note, 12.0, 0xff7689)
+            }
+        }
+    }
+}

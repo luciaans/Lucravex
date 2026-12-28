@@ -1,0 +1,101 @@
+namespace lucravex
+
+@derive(sql.Row)
+struct Metadata { media: str,width: i64,height: i64,frames: i64,native_cursor: i64,fps: i64 }
+@derive(sql.Row,Copy)
+struct Recorded { ms: i64,x: i64,y: i64,flags: i64 }
+@derive(sql.Row,Copy)
+struct ZoomRow { start_ms: i64,last_ms: i64,x: f64,y: f64 }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct DirectorData { effects: Option<Proposal>,levels: Vec<f64> }
+@derive(std.Json,Copy)
+@std.Json(deny_unknown_fields)
+struct Edits { first: u64,end: u64,look: Look }
+
+fn store_edits(b: Studio) needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE IF NOT EXISTS studio(id INTEGER PRIMARY KEY, edits TEXT NOT NULL); CREATE TABLE IF NOT EXISTS director(id INTEGER PRIMARY KEY, data TEXT NOT NULL);")?
+    let json=std.json.encode(Edits { first: b.first,end: b.end,look: b.look })
+    let data=DirectorData { effects: b.effects.clone(),levels: [] }
+    for k in b.timeline.keys { data.levels.push(k.zoom) }
+    let encoded=std.json.encode(data)
+    sql.tx_write { mut tx =>
+        let _=tx.exec(sql"INSERT OR REPLACE INTO studio VALUES(1,$json)")?
+        let _=tx.exec(sql"INSERT OR REPLACE INTO director VALUES(1,$encoded)")?
+        let _=tx.exec(sql"DELETE FROM keyframes")?
+        for k in b.timeline.keys {
+            let _=tx.exec(sql"INSERT INTO keyframes VALUES(${k.start.to_i64()},${k.last.to_i64()},${k.x},${k.y})")?
+        }
+    }?
+}
+
+fn project_stamp(path: str) -> u64 needs { std.sys.Fs } {
+    let h = try {
+        let st = std.sys.Fs.stat(path)?
+        st.modified.ns.to_u64() ^ (st.len * 1000003u64)
+    } catch {
+        std.sys.IoError { .. } => return 0,
+    }
+    let wal_h = try {
+        let w = std.sys.Fs.stat("$path-wal")?
+        (w.modified.ns.to_u64() * 31u64) ^ (w.len * 997u64)
+    } catch {
+        std.sys.IoError { .. } => 0u64,
+    }
+    let total = h ^ wal_h
+    if total == 0 { 1u64 } else { total }
+}
+
+fn load_project(mut b: Studio,path: str) needs { sql.Db,std.sys.Fs } fails { sql.Error,Invalid,std.sys.IoError } {
+    let m=sql"SELECT media,width,height,frames,native_cursor,fps FROM project WHERE version=1".query_one<Metadata>()?
+    require(m.width>0 && m.height>0 && m.width<=8192 && m.height<=8192 && m.frames>0 && m.frames<=5184000 && (m.fps==60 || m.fps==30),"Unsupported project dimensions or duration")?
+    require(m.media.ends_with(".source.mkv") && !m.media.contains("/") && !m.media.contains("\\") && !m.media.contains(":"),"Invalid source filename")?
+    let normalized=path.replace("\\","/")
+    let dir=std.path.parent(normalized) ?? "."
+    let source=std.path.join(dir,m.media)
+    require(std.sys.Fs.exists(source)?,"Missing source video. Keep the MKV beside the project.")?
+    let v=Video { w: m.width.to_u64(),h: m.height.to_u64(),frames: (m.frames*60/m.fps).to_u64() }
+    let t=Timeline {}
+    let duration=(v.frames*1000+59)/60
+    let events=sql"SELECT ms,x,y,flags FROM events ORDER BY ms".query_as<Recorded>()?
+    for e in events {
+        require(e.ms>=0 && e.ms.to_u64()<duration && e.x>=-1 && e.x<m.width && e.y>=-1 && e.y<m.height && e.flags>=0 && e.flags<=63,"Invalid input event")?
+        mark_idle(mut t,e.ms.to_u64())
+        t.events.push(Sample { ms: e.ms.to_u64(),x: e.x.to_i32(),y: e.y.to_i32(),flags: e.flags.to_i32() })
+    }
+    mark_idle(mut t,v.frames*1000/60)
+    let keys=sql"SELECT start_ms,last_ms,x,y FROM keyframes ORDER BY start_ms".query_as<ZoomRow>()?
+    let next=0u64
+    for k in keys {
+        require(k.start_ms>=0 && k.start_ms.to_u64()>=next && k.last_ms>=k.start_ms && k.last_ms.to_u64()<duration && k.x>=0.0 && k.x<=v.w.to_f64() && k.y>=0.0 && k.y<=v.h.to_f64(),"Invalid focus point")?
+        t.keys.push(Focus { start: k.start_ms.to_u64(),last: k.last_ms.to_u64(),x: k.x,y: k.y })
+        next=k.last_ms.to_u64()+1
+    }
+    let edits=Edits { first: 0,end: v.frames,look: Look {} }
+    if sql"SELECT count(*) FROM sqlite_master WHERE type='table' AND name='studio'".scalar<i64>()?>0 {
+        let json=sql"SELECT edits FROM studio WHERE id=1".scalar<str>()?
+        edits=std.json.decode<Edits>(json) ?? fail Invalid { reason: "Invalid style data" }
+        require(edits.first<edits.end && edits.end<=v.frames && edits.look.theme<8 && edits.look.ratio<4 && edits.look.padding<=14 && edits.look.radius<=32 && edits.look.scale>=1 && edits.look.scale<=3 && edits.look.inset<=16 && edits.look.style<3 && edits.look.quality<5 && edits.look.speed<5 && edits.look.crop_top<=25 && edits.look.crop_bottom<=25 && edits.look.crop_left<=25 && edits.look.crop_right<=25,"Invalid trim or style")?
+    }
+    let effects: Option<Proposal> = .None
+    if sql"SELECT count(*) FROM sqlite_master WHERE type='table' AND name='director'".scalar<i64>()?>0 {
+        let raw=sql"SELECT data FROM director WHERE id=1".scalar<str>()?
+        let data=std.json.decode<DirectorData>(raw) ?? fail Invalid { reason: "Invalid Director data" }
+        if data.effects is .Some(p) { validate_proposal(p,0,duration,2)? }
+        require(data.levels.len()==t.keys.len(),"Zoom count mismatch")?
+        for i in 0..t.keys.len() {
+            require(data.levels[i]>=1.0 && data.levels[i]<=3.0,"Invalid zoom level")?
+            t.keys[i].zoom=data.levels[i]
+        }
+        effects=data.effects.clone()
+    }
+    b.has_audio=sql"SELECT count(*) FROM sqlite_master WHERE type='table' AND name='audio'".scalar<i64>()?>0
+    b.undo.clear(); b.redo.clear(); b.peaks.clear(); b.draft=""
+    if b.path!=path { b.wallpaper="" }
+    b.effects=move effects; b.before=Revision {}; b.pending=false
+    b.video=v; b.timeline=move t; b.source=move source; b.path=path.clone()
+    b.first=edits.first; b.at=b.first; b.end=edits.end; b.look=edits.look; b.native=m.native_cursor!=0
+    b.home=false; b.setup=false; b.selected=0; b.seek=true; b.playing=false
+    b.file_stamp=project_stamp(path)
+    b.note=""
+}

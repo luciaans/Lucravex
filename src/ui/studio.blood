@@ -1,0 +1,566 @@
+namespace lucravex
+
+extern service StudioHost {
+    fn font_path(slot: i32,mut path: [u8]) -> i32 = "bf_font_path"
+    fn gpu_zoom(w: u64,h: u64,src: [u8],axes: [i32],mut pixels: [u8]) -> i32 = "bf_gpu_zoom"
+    fn gpu_close() = "bf_gpu_close"
+    fn speaker_open() -> i32 = "bf_speaker_open"
+    fn speaker_start() -> i32 = "bf_speaker_start"
+    fn speaker_pending() -> i32 = "bf_speaker_pending"
+    fn speaker_write(pcm: [u8]) -> i32 = "bf_speaker_write"
+    fn speaker_close() = "bf_speaker_close"
+    fn icon() = "bf_icon"
+    fn dialog(kind: i32, mut path: [u8]) -> i32 = "bf_dialog"
+    fn hud(mut pixels: [u8], w: u64, h: u64, flags: i32, age: u64, label: [u8]) = "bf_hud"
+    fn sources() -> u64 = "bf_sources"
+    fn monitors() -> u64 = "bf_monitors"
+    fn title(index: u64, mut text: [u8]) -> u64 = "bf_title"
+    fn ai_start(id: u64,request: [u8]) -> i32 = "bf_ai_start"
+    fn ai_poll(mut data: [u8],expired: i32) -> i32 = "bf_ai_poll"
+    fn ai_close() = "bf_ai_close"
+    fn provider(id: u64) -> i32 = "bf_provider"
+    fn bitmap(path: [u8], mut pixels: [u8], side: i32) -> i32 = "bf_bitmap"
+    fn stdin_line(mut out: [u8]) -> i32 = "bf_stdin_line"
+    fn stdout_line(data: [u8]) -> i32 = "bf_stdout_line"
+    fn mcp_online() = "bf_mcp_online"
+    fn mcp_status() -> i32 = "bf_mcp_status"
+}
+
+struct Target { name: str, window: u64 = 0, display: u64 = 0 }
+
+@derive(std.Json)
+struct RecentProject {
+    name: str,
+    path: str,
+    w: u64 = 0,
+    h: u64 = 0,
+    frames: u64 = 0,
+}
+
+@derive(Copy,Eq)
+enum Job { None, Open, Save, Record, Export, Attach, Wallpaper, Refresh, Director, ClearRecent, SavePresets }
+
+
+enum Msg {
+    Segment { index: u64,edge: u64,offset: u64 }, Snap, Grid, History { forward: bool }, BeginSlider, Rate { index: u64 }, RemoveEdit { kind: u64,index: u64 }, Draft { text: str },
+    Apply, Restore, Setup, Home, GoRecord, Resume, OpenRecent { index: u64 }, ClearRecent,
+    Tab { index: u64 }, SetTheme { value: u64 }, SetRatio { value: u64 }, SetStyle { value: u64 },
+    SetQuality { value: u64 }, Adjust { index: u64, more: bool }, SetSlider { index: u64, ratio: f32 },
+    ResetSlider { index: u64 }, RandomTheme, JumpEdge { to_end: bool },
+    ApplyLook { look: Look }, SavePreset, DeletePreset { index: u64 },
+    ClearWallpaper, AddCallout { text: str }, DeleteCallout { index: u64 }, ClearCuts, ClearSpeeds,
+    Tick, Work { job: Job }, Stop, Sources, Pick { index: u64 }, Cycle { index: u64 },
+    Mute, Play, Handle { edge: u64 }, Scrub { at: f32 }, Seek { at: f32 }, FinishTrim { at: f32 }, Trim { start: bool }, Cut, Reset, Add, Delete, Shift { right: bool },
+    Step { right: bool }, Strength { more: bool }, SetZoomPreset { index: u64 }, ZoomDuration { longer: bool }, AddSpeed, CropPreset, Grab { index: u64 }, Drop { at: f32,done: bool },
+    Select { index: u64 }, Pan { x: f32, y: f32 }, Expand { id: ui.Id }, Collapse,
+    Text { index: u64, value: str }, Line { id: ui.Id }, Send, Menu, Provider { index: u64 },
+    Effort, Remove { index: u64 }, Preview { index: u64 },
+}
+
+@derive(Copy,std.Json)
+struct Look {
+    theme: u8 = 0, ratio: u8 = 0, padding: u8 = 6, radius: u8 = 16,
+    shadow: bool = true, scale: u8 = 1, ripple: bool = true, hud: bool = true,
+    inset: u8 = 0, style: u8 = 1, hide_idle: bool = false, quality: u8 = 0, speed: u8 = 1,
+    crop_top: u8 = 0, crop_bottom: u8 = 0, crop_left: u8 = 0, crop_right: u8 = 0, motion_blur: bool = false,
+}
+
+fn clip_speed(code: u8) -> f64 {
+    if code==0 { 0.75 } else if code==2 { 1.25 } else if code==3 { 1.5 } else if code==4 { 2.0 } else { 1.0 }
+}
+
+fn speed_label(code: u8) -> str {
+    if code==0 { "0.75×" } else if code==2 { "1.25×" } else if code==3 { "1.5×" } else if code==4 { "2×" } else { "1×" }
+}
+
+fn effective_weight(b: Studio, ms: u64) -> f64 {
+    frame_weight(b.effects, ms) / clip_speed(b.look.speed)
+}
+
+@derive(std.Json)
+struct LookPreset {
+    name: str,
+    look: Look,
+}
+
+struct Studio {
+    segment: u64 = 0, undo: Vec<EditState> = [], redo: Vec<EditState> = [], snap: bool = true, grid: bool = false,
+    draft: str = "", peaks: Vec<u8> = [],
+    effects: Option<Proposal> = .None, before: Revision = Revision {}, pending: bool=false, headless: bool=false,
+    job: Job = .None, busy: Job = .None, cancel: bool = false, progress: u64 = 0,
+    audio: u64=0, has_audio: bool=false, muted: bool=false,
+    setup: bool = false, home: bool = true, record_hud: bool = true, art: ui.ImageId = ui.ImageId.none(), home_art: ui.ImageId = ui.ImageId.none(), hero_art: ui.ImageId = ui.ImageId.none(), card2_art: ui.ImageId = ui.ImageId.none(), card3_art: ui.ImageId = ui.ImageId.none(), live_ratio: f32 = 1.6,
+    recent: Vec<RecentProject> = [], open_target: str = "", tab: u64 = 0, presets: Vec<LookPreset> = [],
+    frame: ui.ImageId = ui.ImageId.none(),
+    targets: Vec<Target> = [], target: u64 = 0, sources: bool = false,
+    video: Video = Video { w: 0, h: 0, frames: 0 }, timeline: Timeline = Timeline {},
+    path: str = "", source: str = "", note: str = "", wallpaper: str = "",
+    playing: bool = false, seek: bool = false, dirty: bool = false, native: bool = false,
+    fps: u64 = 60, os_cursor: bool = false, gif: bool = false, at: u64 = 0,
+    drag_start: u64=0, edge: u64 = 0, first: u64 = 0, end: u64 = 0, selected: u64 = 0, look: Look = Look {},
+    dock: Dock = Dock {}, now: u64 = 0, file_stamp: u64 = 0, last_poll: u64 = 0, mcp_online: bool = false, sync_flash: u64 = 0,
+}
+
+fn shell(b: Studio, mut sh: ui.app.Shell<u64,Msg>) {
+    sh.window_with(1,"Lucravex",.{ kind: .Standard { initial_size: .{ w: 1216.0, h: 762.0 }, min: .Some(.{ w: 960.0, h: 670.0 }) }, capacity: 768, screen_share_private: b.busy==.Record })
+    let ms = if b.busy != .None || b.playing { 1i64 } else if b.home || b.end == 0 || b.setup { 500i64 } else { 16i64 }
+    sh.every("tick",std.time.millis(ms),Msg.Tick)
+}
+
+fn timecode(frame: u64) -> str {
+    let sec = frame/60%60
+    let pad = if sec<10 { "0" } else { "" }
+    "${frame/3600}:$pad$sec"
+}
+
+fn precise_time(frame: u64) -> str {
+    let ff=frame%60
+    let pad=if ff<10 { "0" } else { "" }
+    "${timecode(frame)}:$pad$ff"
+}
+
+fn zoom_label(z: f64) -> str {
+    let percent=(z*100.0+0.5).to_u64()
+    let pad=if percent%100<10 { "0" } else { "" }
+    "${percent/100}.$pad${percent%100}×"
+}
+
+fn move_key(mut b: Studio,desired: u64) {
+    let i=b.selected
+    if i>=b.timeline.keys.len() { return }
+    let k=b.timeline.keys[i]
+    let span=k.last-k.start
+    let lo=if i==0 { 0 } else { b.timeline.keys[i-1].last+1 }
+    let hi=if i+1==b.timeline.keys.len() { (b.video.frames*1000+59)/60-1 } else { b.timeline.keys[i+1].start-1 }
+    let limit=std.num.max(k.start,(b.video.frames-1)*1000/60)
+    let start=std.num.clamp(desired,lo,std.num.min(limit,hi-span))
+    b.timeline.keys[i].start=start
+    b.timeline.keys[i].last=start+span
+    b.at=std.num.clamp(boundary(start),b.first,b.end-1)
+}
+
+fn edit_key(mut b: Studio, action: Msg) {
+    let ms = b.at*1000/60
+    let keys = b.timeline.keys.len()
+    if action is .Add {
+        for i in 0..keys {
+            let k=b.timeline.keys[i]
+            if k.start==ms { b.selected=i; return }
+            if k.start<ms && ms<=k.last { b.timeline.keys[i].last=ms-1 }
+        }
+        b.timeline.keys.push(Focus { start: ms, last: ms, x: b.video.w.to_f64()/2.0, y: b.video.h.to_f64()/2.0 })
+        b.timeline.keys.sort_by { a,c => a.start.cmp(c.start) }
+        for i in 0..keys+1 { if b.timeline.keys[i].start==ms { b.selected=i } }
+        return
+    }
+    if b.selected>=keys { return }
+    let i = b.selected
+    let k = b.timeline.keys[i]
+    match action {
+        .Select(index) => {
+            if index>=keys { return }
+            b.selected=index
+            b.at=std.num.clamp((b.timeline.keys[index].start*60+999)/1000,b.first,b.end-1)
+        },
+        .Delete => { let _ = b.timeline.keys.remove(i) ?? return; if i>0 { b.selected-=1 } },
+        .Shift(right) => {
+            move_key(mut b,if right { k.start+250 } else { k.start-std.num.min(k.start,250u64) })
+        },
+        .Strength(more) => {
+            b.timeline.keys[i].zoom=std.num.clamp(k.zoom+if more { 0.1 } else { -0.1 },1.0,3.0)
+        },
+        .Pan { x,y } => {
+            b.timeline.keys[i].x=std.num.clamp(x,0.0,1.0).to_f64()*b.video.w.to_f64()
+            b.timeline.keys[i].y=std.num.clamp(y,0.0,1.0).to_f64()*b.video.h.to_f64()
+        },
+        _ => {},
+    }
+}
+
+fn change(mut b: Studio, index: u64) {
+    match index {
+        0 => b.look.theme=(b.look.theme+1)%8,
+        1 => b.look.ratio=(b.look.ratio+1)%4,
+        2 => b.look.padding=(b.look.padding+2)%16,
+        3 => b.look.radius=(b.look.radius+8)%40,
+        4 => b.look.shadow=!b.look.shadow,
+        5 => b.look.scale=b.look.scale%3+1,
+        6 => b.look.ripple=!b.look.ripple,
+        7 => {
+            if b.setup || b.end==0 { b.record_hud=!b.record_hud }
+            else { b.look.hud=!b.look.hud }
+        },
+        8 => b.fps=if b.fps==60 { 30 } else { 60 },
+        11 => b.audio=(b.audio+1)%4,
+        9 => b.os_cursor=!b.os_cursor,
+        12 => b.look.inset=(b.look.inset+4)%20,
+        13 => b.look.hide_idle=!b.look.hide_idle,
+        14 => b.look.speed=(b.look.speed+1)%5,
+        19 => b.look.motion_blur=!b.look.motion_blur,
+        _ => b.gif=!b.gif,
+    }
+    if (index<8 || index==12 || index==13 || index==19) && b.end>0 && !b.setup { b.dirty=true }
+}
+
+fn accept_edit(mut b: Studio,move result: Proposal) -> bool {
+    try { validate_proposal(result,0,(b.video.frames*1000+59)/60,2)? } catch {
+        Invalid { reason } => { b.note=reason.clone(); return false },
+    }
+    if !b.home && !b.setup { checkpoint(mut b) }
+    b.effects=.Some(move result)
+    true
+}
+
+fn add_cut(mut b: Studio) {
+    if b.end<=b.first+10 { return }
+    let a=b.at*1000/60
+    let hi=b.end*1000/60
+    let z=std.num.min(hi,a+1500)
+    if z<=a+100 { return }
+    let p=if b.effects is .Some(existing) { existing.clone() } else {
+        Proposal { trim: .None,cut_ranges: [],zoom_keyframes: [],speed_ramps: [],callouts: [] }
+    }
+    for r in p.speed_ramps {
+        if a<r.end_ms && z>r.start_ms { b.note="Remove the speed segment here first"; return }
+    }
+    for c in p.callouts {
+        if a<c.end_ms && z>c.start_ms { b.note="Remove the label here first"; return }
+    }
+    let next: Vec<Span> = []
+    let inserted=false
+    for c in p.cut_ranges {
+        if !inserted && a<=c.start_ms {
+            next.push(Span { start_ms: a,end_ms: z })
+            inserted=true
+        }
+        next.push(c)
+    }
+    if !inserted { next.push(Span { start_ms: a,end_ms: z }) }
+    let merged: Vec<Span> = []
+    for c in next {
+        if !merged.is_empty() && c.start_ms<=merged[merged.len()-1].end_ms {
+            merged[merged.len()-1].end_ms=std.num.max(merged[merged.len()-1].end_ms,c.end_ms)
+        } else {
+            merged.push(c)
+        }
+    }
+    let cut_ms=0u64
+    for c in merged { cut_ms+=c.end_ms-c.start_ms }
+    let lo=b.first*1000/60
+    if lo+cut_ms>=hi { return }
+    let result=Proposal { trim: p.trim,cut_ranges: move merged,zoom_keyframes: p.zoom_keyframes.clone(),speed_ramps: p.speed_ramps.clone(),callouts: p.callouts.clone() }
+    if !accept_edit(mut b,move result) { return }
+    b.playing=false; b.seek=true; b.note="Cut added"
+}
+
+fn add_speed_ramp(mut b: Studio) {
+    if b.end<=b.first+10 { return }
+    let a=b.at*1000/60
+    let hi=b.end*1000/60
+    let z=std.num.min(hi,a+2000)
+    if z<=a+200 { return }
+    let p=if b.effects is .Some(existing) { existing.clone() } else {
+        Proposal { trim: .None,cut_ranges: [],zoom_keyframes: [],speed_ramps: [],callouts: [] }
+    }
+    if !kept(p,a,z) { b.note="Cannot speed-ramp over a cut"; return }
+    for r in p.speed_ramps {
+        if a<r.end_ms && z>r.start_ms { b.note="Change the existing segment speed"; return }
+    }
+    let next: Vec<Ramp> = []
+    let inserted=false
+    for r in p.speed_ramps {
+        if !inserted && a<=r.start_ms {
+            next.push(Ramp { start_ms: a,end_ms: z,from_speed: 2.0,to_speed: 2.0 })
+            inserted=true
+        }
+        next.push(r)
+    }
+    if !inserted { next.push(Ramp { start_ms: a,end_ms: z,from_speed: 2.0,to_speed: 2.0 }) }
+    let merged: Vec<Ramp> = []
+    for r in next {
+        if !merged.is_empty() && r.start_ms==merged[merged.len()-1].end_ms && merged[merged.len()-1].from_speed==2.0 && merged[merged.len()-1].to_speed==2.0 && r.from_speed==2.0 && r.to_speed==2.0 {
+            merged[merged.len()-1].end_ms=std.num.max(merged[merged.len()-1].end_ms,r.end_ms)
+        } else {
+            merged.push(r)
+        }
+    }
+    let result=Proposal { trim: p.trim,cut_ranges: p.cut_ranges.clone(),zoom_keyframes: p.zoom_keyframes.clone(),speed_ramps: move merged,callouts: p.callouts.clone() }
+    if !accept_edit(mut b,move result) { return }
+    b.playing=false; b.seek=true; b.note="2× speed segment added"
+}
+
+fn add_callout(mut b: Studio, raw_text: str) {
+    if b.end<=b.first+10 { return }
+    let trimmed=raw_text.trim()
+    let txt=if trimmed.is_empty() { "Highlight" } else { trimmed }
+    let n=txt.floor_char_boundary(std.num.min(64u64,txt.len()))
+    let label=txt[0..n]
+    let a=b.at*1000/60
+    let hi=b.end*1000/60
+    let z=std.num.min(hi,a+2000)
+    if z<=a+200 { return }
+    let p=if b.effects is .Some(existing) { existing.clone() } else {
+        Proposal { trim: .None,cut_ranges: [],zoom_keyframes: [],speed_ramps: [],callouts: [] }
+    }
+    if !kept(p,a,z) { b.note="Cannot place callout over a cut"; return }
+    for c in p.callouts {
+        if a<c.end_ms && z>c.start_ms { b.note="Callout overlaps existing label"; return }
+    }
+    let next: Vec<Callout> = []
+    let inserted=false
+    for c in p.callouts {
+        if !inserted && a<=c.start_ms {
+            next.push(Callout { start_ms: a,end_ms: z,text: label.clone() })
+            inserted=true
+        }
+        next.push(c.clone())
+    }
+    if !inserted { next.push(Callout { start_ms: a,end_ms: z,text: label.clone() }) }
+    let result=Proposal { trim: p.trim,cut_ranges: p.cut_ranges.clone(),zoom_keyframes: p.zoom_keyframes.clone(),speed_ramps: p.speed_ramps.clone(),callouts: move next }
+    if !accept_edit(mut b,move result) { return }
+    b.playing=false; b.seek=true; b.note="Callout added"
+}
+
+fn respond(mut b: Studio, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    if msg is .Tick {
+        b.now=std.perf.now_ns()/1000000
+        if b.sync_flash>0 { b.sync_flash-=1 }
+        animate_dock(mut b.dock,b.now)
+
+        return
+    }
+    if b.busy != .None {
+        if msg is .Stop || (b.busy==.Director && msg is .Send) { b.cancel=true }
+        return
+    }
+    if b.pending {
+        match msg {
+            .Apply => { b.pending=false; b.note="Applied. Save to keep changes."; return },
+            .Restore => { restore_revision(mut b); return },
+            .Mute | .Play | .Step(_) | .Scrub(_) => {},
+            _ => return,
+        }
+    }
+    if b.end>0 && !b.home && !b.setup && (edit_action(msg) || msg is .BeginSlider) { checkpoint(mut b) }
+    match msg {
+        .Snap => b.snap=!b.snap,
+        .Grid => b.grid=!b.grid,
+        .History(forward) => history(mut b,forward),
+        .BeginSlider => {},
+        .Draft(text) => b.draft=text.clone(),
+        .Rate(index) => {
+            if b.effects is .Some(p) && index<p.speed_ramps.len() {
+                let next=p.clone()
+                let speed=p.speed_ramps[index].from_speed
+                let rate=if speed<1.0 { 1.25f64 } else if speed<1.5 { 1.5 } else if speed<2.0 { 2.0 } else if speed<3.0 { 3.0 } else { 0.5 }
+                next.speed_ramps[index].from_speed=rate
+                next.speed_ramps[index].to_speed=rate
+                b.effects=.Some(move next); b.seek=true; b.playing=false
+            }
+        },
+        .RemoveEdit { kind,index } => {
+            if b.effects is .Some(p) {
+                let next=p.clone()
+                if kind==0 && index<p.cut_ranges.len() { let _=next.cut_ranges.remove(index) ?? return }
+                if kind==1 && index<p.speed_ramps.len() { let _=next.speed_ramps.remove(index) ?? return }
+                b.effects=.Some(move next); b.seek=true; b.playing=false
+            }
+        },
+        .Restore => restore_revision(mut b),
+        .Setup => { b.setup=!b.setup; b.home=false; b.playing=false; b.sources=false; b.note="" },
+        .Home => { b.home=true; b.setup=false; b.playing=false; b.sources=false; b.note="" },
+        .GoRecord => { b.home=false; b.setup=true; b.playing=false; b.sources=false; b.note=""; b.job=.Refresh },
+        .Resume => { if b.end>0 { b.home=false; b.setup=false; b.sources=false; b.note="" } },
+        .OpenRecent(index) => {
+            if index<b.recent.len() {
+                b.open_target=b.recent[index].path.clone()
+                b.playing=false; b.sources=false; b.note=""; b.job=.Open
+            }
+        },
+        .ClearRecent => { b.recent.clear(); b.job=.ClearRecent },
+        .Tab(index) => { if index<5 { b.tab=index } },
+        .SetTheme(v) => { if v<8 { b.look.theme=v.to_u8(); if b.end>0 && !b.setup { b.dirty=true } } },
+        .SetRatio(v) => { if v<4 { b.look.ratio=v.to_u8(); if b.end>0 && !b.setup { b.dirty=true } } },
+        .SetStyle(v) => { if v<3 { b.look.style=v.to_u8(); if b.end>0 && !b.setup { b.dirty=true } } },
+        .SetQuality(v) => { if v<5 { b.look.quality=v.to_u8() } },
+        .Adjust { index, more } => {
+            if index==2 {
+                b.look.padding=if more { std.num.min(14u8,b.look.padding+2) } else if b.look.padding>=2 { b.look.padding-2 } else { 0 }
+            } else if index==3 {
+                b.look.radius=if more { std.num.min(32u8,b.look.radius+4) } else if b.look.radius>=4 { b.look.radius-4 } else { 0 }
+            } else if index==12 {
+                b.look.inset=if more { std.num.min(16u8,b.look.inset+4) } else if b.look.inset>=4 { b.look.inset-4 } else { 0 }
+            }
+            if b.end>0 && !b.setup { b.dirty=true }
+        },
+        .SetSlider { index, ratio } => {
+            let r=std.num.clamp(ratio,0.0f32,1.0f32)
+            if index==2 { b.look.padding=((r*7.0+0.5).to_u64()*2).to_u8() }
+            else if index==3 { b.look.radius=((r*8.0+0.5).to_u64()*4).to_u8() }
+            else if index==12 { b.look.inset=((r*4.0+0.5).to_u64()*4).to_u8() }
+            else if index==15 { b.look.crop_top=(r*25.0+0.5).to_u64().to_u8() }
+            else if index==16 { b.look.crop_bottom=(r*25.0+0.5).to_u64().to_u8() }
+            else if index==17 { b.look.crop_left=(r*25.0+0.5).to_u64().to_u8() }
+            else if index==18 { b.look.crop_right=(r*25.0+0.5).to_u64().to_u8() }
+            if b.end>0 && !b.setup { b.dirty=true }
+        },
+        .ResetSlider(index) => {
+            if index==2 { b.look.padding=6 }
+            else if index==3 { b.look.radius=16 }
+            else if index==12 { b.look.inset=0 }
+            else if index==15 { b.look.crop_top=0 }
+            else if index==16 { b.look.crop_bottom=0 }
+            else if index==17 { b.look.crop_left=0 }
+            else if index==18 { b.look.crop_right=0 }
+            if b.end>0 && !b.setup { b.dirty=true }
+        },
+        .CropPreset => {
+            if b.look.crop_top==11 && b.look.crop_bottom==5 {
+                b.look.crop_top=0; b.look.crop_bottom=0
+            } else {
+                b.look.crop_top=11; b.look.crop_bottom=5; b.look.crop_left=0; b.look.crop_right=0
+            }
+            if b.end>0 && !b.setup { b.dirty=true }
+        },
+        .RandomTheme => {
+            let step=3u64+(b.now%5)
+            b.look.theme=((b.look.theme.to_u64()+step)%8).to_u8()
+            if b.end>0 && !b.setup { b.dirty=true }
+        },
+        .JumpEdge(to_end) => {
+            if b.end>0 {
+                b.playing=false
+                b.at=if to_end { b.end-1 } else { b.first }
+                b.seek=true
+            }
+        },
+        .ApplyLook(look) => { b.look=look; if b.end>0 && !b.setup { b.dirty=true }; b.note="Preset applied" },
+        .SavePreset => { let n=b.presets.len()+1; b.presets.push(LookPreset { name: "Preset $n", look: b.look }); b.job=.SavePresets; b.note="Preset saved" },
+        .DeletePreset(index) => { if index<b.presets.len() { let _=b.presets.remove(index) ?? return; b.job=.SavePresets } },
+        .Work(job) => { b.playing=false; b.sources=false; b.job=job },
+        .Sources => { b.sources=!b.sources; if b.sources { b.job=.Refresh; b.playing=false } },
+        .Pick(index) => { b.target=index; b.sources=false; b.note="" },
+        .Cycle(index) => change(mut b,index),
+        .Mute => {
+            if !b.has_audio { return }
+            b.muted=!b.muted
+            if b.playing { b.seek=true }
+        },
+        .Play => {
+            if b.end==0 { return }
+            if b.at+1>=b.end { b.at=b.first; b.seek=true }
+            b.playing=!b.playing
+        },
+        .Step(right) => {
+            if b.end==0 { return }
+            b.playing=false
+            if right && b.at+1<b.end { b.at+=1 }
+            if !right && b.at>b.first { b.at-=1 }
+            b.seek=true
+        },
+        .Segment { index,edge,offset } => {
+            b.playing=false; b.edge=edge; b.drag_start=offset; b.segment=index
+            b.tab=if edge<7 { 1 } else { 4 }
+        },
+        .Grab(index) => {
+            if index>=b.timeline.keys.len() { return }
+            b.playing=false; b.edge=3; b.drag_start=b.timeline.keys[index].start
+            edit_key(mut b,.Select(index))
+        },
+        .Drop { at,done } => {
+            if b.edge>=4 && b.end>0 {
+                retime_segment(mut b,(at*b.video.frames.to_f32()+0.5).to_u64())
+                if done { b.edge=0; b.seek=true }
+                return
+            }
+            if b.edge!=3 || b.end==0 { return }
+            let frame=std.num.min(b.video.frames-1,(at*b.video.frames.to_f32()+0.5).to_u64())
+            move_key(mut b,frame*1000/60)
+            if done { b.edge=0; b.seek=true }
+        },
+        .Handle(edge) => {
+            if edge==0 && b.edge==3 { move_key(mut b,b.drag_start); b.seek=true }
+            b.edge=edge; b.playing=false
+        },
+        .Seek(at) | .Scrub(at) | .FinishTrim(at) => {
+            if b.end==0 { return }
+            if msg is .Scrub(_) { b.edge=0 }
+            let index=(at*b.video.frames.to_f32()).to_u64()
+            if b.edge==1 { b.first=std.num.min(index,b.end-1) }
+            if b.edge==2 { b.end=std.num.clamp(index,b.first+1,b.video.frames) }
+            if msg is .FinishTrim(_) { b.edge=0 }
+            b.at=std.num.clamp(index,b.first,b.end-1)
+            b.playing=false; b.seek=true
+        },
+        .Trim(start) => {
+            if b.end==0 { return }
+            if start { b.first=b.at } else { b.end=b.at+1 }
+            b.playing=false
+        },
+        .ClearWallpaper => { b.wallpaper=""; if b.end>0 && !b.setup { b.dirty=true }; b.note="Wallpaper cleared" },
+        .AddCallout(text) => {
+            if text.trim().is_empty() { b.note="Enter a label first"; return }
+            for ch in std.bytes.of_str(text) { if ch<32 || ch==127 { b.note="Use one line of text"; return } }
+            add_callout(mut b,text)
+        },
+        .DeleteCallout(index) => {
+            if b.effects is .Some(existing) && index<existing.callouts.len() {
+                let next: Vec<Callout> = []
+                for i in 0..existing.callouts.len() {
+                    if i!=index { next.push(existing.callouts[i].clone()) }
+                }
+                b.effects=.Some(Proposal { trim: existing.trim,cut_ranges: existing.cut_ranges.clone(),zoom_keyframes: existing.zoom_keyframes.clone(),speed_ramps: existing.speed_ramps.clone(),callouts: move next })
+                b.playing=false; b.seek=true; b.note="Callout removed"
+            }
+        },
+        .ClearCuts => {
+            if b.effects is .Some(existing) && !existing.cut_ranges.is_empty() {
+                b.effects=.Some(Proposal { trim: existing.trim,cut_ranges: [],zoom_keyframes: existing.zoom_keyframes.clone(),speed_ramps: existing.speed_ramps.clone(),callouts: existing.callouts.clone() })
+                b.playing=false; b.seek=true; b.note="Cuts cleared"
+            }
+        },
+        .ClearSpeeds => {
+            if b.effects is .Some(existing) && !existing.speed_ramps.is_empty() {
+                b.effects=.Some(Proposal { trim: existing.trim,cut_ranges: existing.cut_ranges.clone(),zoom_keyframes: existing.zoom_keyframes.clone(),speed_ramps: [],callouts: existing.callouts.clone() })
+                b.playing=false; b.seek=true; b.note="Speed ramps cleared"
+            }
+        },
+        .Cut => { b.tab=1; add_cut(mut b) },
+        .AddSpeed => { b.tab=1; add_speed_ramp(mut b) },
+        .SetZoomPreset(index) => {
+            if !b.timeline.keys.is_empty() && b.selected<b.timeline.keys.len() {
+                let z=if index==0 { 1.25 } else if index==1 { 1.5 } else if index==2 { 2.0 } else if index==3 { 2.5 } else { 3.0 }
+                b.timeline.keys[b.selected].zoom=z
+                b.playing=false; b.seek=true
+            }
+        },
+        .ZoomDuration(longer) => {
+            if !b.timeline.keys.is_empty() && b.selected<b.timeline.keys.len() && b.video.frames>0 {
+                let k=b.timeline.keys[b.selected]
+                let max_last=if b.selected+1<b.timeline.keys.len() && b.timeline.keys[b.selected+1].start>0 {
+                    b.timeline.keys[b.selected+1].start-1
+                } else {
+                    b.video.frames*1000/60-1
+                }
+                b.timeline.keys[b.selected].last=if longer {
+                    std.num.min(max_last,k.last+500)
+                } else if k.last>=k.start+500 {
+                    k.last-500
+                } else {
+                    k.start
+                }
+                b.playing=false; b.seek=true
+            }
+        },
+        .Reset => {
+            b.first=0; b.end=b.video.frames
+            if b.effects is .Some(existing) && (!existing.cut_ranges.is_empty() || !existing.speed_ramps.is_empty()) {
+                b.effects=.Some(Proposal { trim: existing.trim,cut_ranges: [],zoom_keyframes: existing.zoom_keyframes.clone(),speed_ramps: [],callouts: existing.callouts.clone() })
+            }
+        },
+        .Add | .Shift(_) | .Strength(_) | .Delete | .Select(_) | .Pan { .. } => {
+            if b.end>0 { if msg is .Add { b.tab=2 }; b.edge=0; edit_key(mut b,msg); b.playing=false; b.seek=true }
+        },
+        _ => dock_message(mut b,move msg,mut cmds),
+    }
+}

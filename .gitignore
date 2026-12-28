@@ -1,0 +1,12 @@
+.blood/
+*.exe
+*.pdb
+*.obj
+*.bf
+*.bf-*
+*.mkv
+*.mp4
+*.gif
+*.pcm
+*.flac
+dist/

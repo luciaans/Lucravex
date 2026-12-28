@@ -1,0 +1,202 @@
+namespace lucravex
+
+// Procedural crimson-rose & warm-gold contour light wave on pure #000000.
+fn viewfinder(host: u64) -> ui.ImageId needs { ui.WindowHost } {
+    let w=960u64
+    let h=600u64
+    let pixels=Vec.filled(w*h*4,255u8)
+    for i in 0..w {
+        let x=i.to_f64()/w.to_f64()
+        let fx=std.num.min(1.0,std.num.min(x/0.16,(1.0-x)/0.16))
+        let ridge=0.49+0.13*std.f64.sin(6.4*x-0.5)+0.045*std.f64.cos(11.5*x)
+        let slope=0.22*std.f64.cos(5.2*x-1.0)
+        for j in 0..h {
+            let y=j.to_f64()/h.to_f64()
+            let fy=std.num.min(1.0,std.num.min(y/0.16,(1.0-y)/0.16))
+            let edge=fx*fy
+            let dist=y-ridge
+            let glow=1.0/(1.0+dist*dist*46.0)
+            let warm=std.num.clamp((x-0.25)*1.2,0.0,1.0)
+            let at=(j*w+i)*4
+            pixels[at]=(glow*(115.0+35.0*warm)*edge).to_u8()
+            pixels[at+1]=(glow*(8.0+26.0*warm)*edge).to_u8()
+            pixels[at+2]=(glow*(26.0+10.0*(1.0-warm))*edge).to_u8()
+        }
+        for line in 0..84 {
+            let t=line.to_f64()/83.0
+            let y=ridge+(t-0.5)*(0.34+slope)+0.11*std.f64.sin(8.2*x+t*2.7-2.2)
+            let pos=std.num.clamp(y*h.to_f64(),2.0,h.to_f64()-3.0)
+            let strength=1.0-std.f64.abs(2.0*t-1.0)
+            let fy=std.num.min(1.0,std.num.min((pos/h.to_f64())/0.16,(1.0-pos/h.to_f64())/0.16))
+            let edge=fx*fy
+            let warm=std.num.clamp((x-0.2)*1.1,0.0,1.0)
+            for k in 0..5 {
+                let j=pos.to_u64()+k-2
+                let a=std.num.max(0.0,1.0-std.f64.abs(j.to_f64()-pos)/2.0)*(0.14+0.86*strength)*edge
+                let at=(j*w+i)*4
+                pixels[at]=std.num.max(pixels[at],std.num.min(255.0,a*(235.0+20.0*a)).to_u8())
+                pixels[at+1]=std.num.max(pixels[at+1],std.num.min(255.0,a*(22.0+72.0*warm+110.0*a*a)).to_u8())
+                pixels[at+2]=std.num.max(pixels[at+2],std.num.min(255.0,a*(58.0-22.0*warm+80.0*a*a)).to_u8())
+            }
+        }
+    }
+    ui.ImageId { raw: ui.WindowHost.image(host,0,pixels,w,h).to_u32() }
+}
+
+fn divider(mut v: ui.View<Msg>,key: str) {
+    let line=surface(mut v,0x1a1a22,0.0)
+    v.row(key,.{ h: .Fixed(1.0),style: line }) { mut _bar => }
+}
+
+fn switch_control(mut v: ui.View<Msg>,index: u64,title: str,on: bool) {
+    v.stack("switch$index",.{ w: .Fixed(38.0),h: .Fixed(22.0) }) { mut s =>
+        let style=s.style(.{ bg: .Some(ink(if on { CRIMSON } else { 0x22222b })),radius: 11.0,color: .Some(ui.Color.clear()),hover_bg: .Some(ink(if on { 0xf22645 } else { 0x30303c })) })
+        s.button_box("toggle","$title ${toggle(on)}",.Fill,.Fill,style,.Cycle(index))
+        let offset=s.spring("sw$index",if on { 16.0f32 } else { 0.0f32 },ui.motion.SETTLE)
+        let thumb=surface(mut s,WHITE,8.0)
+        s.row("thumb",.{ h: .Fill,align: .Center,pad: .{ left: 3.0+offset } }) { mut row =>
+            row.row("dot",.{ w: .Fixed(16.0),h: .Fixed(16.0),style: thumb }) { mut _dot => }
+        }
+    }
+}
+
+fn segment(mut v: ui.View<Msg>,index: u64,title: str,a: str,b: str,second: bool) {
+    let rail=v.style(.{ bg: .Some(ink(0x0e0e14)),radius: 9.0,border: .Some(ink(0x20202a)),border_w: 1.0 })
+    v.row("option$index",.{ align: .Center,h: .Fixed(38.0) }) { mut row =>
+        label(mut row,"name",title,13.5,0xc8c8d4)
+        row.space()
+        row.row("rail",.{ w: .Fixed(166.0),style: rail,pad: ui.Insets.all(3.0) }) { mut r =>
+            for i in 0..2 {
+                let selected=second==(i==1)
+                let style=r.style(.{ radius: 6.0,bg: .Some(ink(if selected { 0x22222d } else { 0x0e0e14 })),border: .Some(ink(if selected { 0x353545 } else { 0x0e0e14 })),border_w: 1.0,color: .Some(ink(if selected { WHITE } else { 0x767684 })),hover_bg: .Some(ink(if selected { 0x2a2a37 } else { 0x171720 })),text_align: .Some(.Center),font: .{ size_pt: 12.0 } })
+                r.button_box("choice$i",if i==0 { a } else { b },.Fill,.Fixed(28.0),style,if selected { .Tick } else { .Cycle(index) })
+            }
+        }
+    }
+}
+
+fn source_picker(mut v: ui.View<Msg>,b: Studio) {
+    let name=if b.target<b.targets.len() { b.targets[b.target].name.clone() } else { "Choose a source" }
+    let style=v.style(.{ bg: .Some(ink(0x0f0f15)),hover_bg: .Some(ink(0x181822)),radius: 10.0,border_w: 1.0,border: .Some(ink(0x262632)),color: .Some(ui.Color.clear()) })
+    v.stack("source",.{ h: .Fixed(44.0) }) { mut s =>
+        s.button_box("choose",name,.Fill,.Fill,style,.Sources)
+        s.row("content",.{ align: .Center,h: .Fill,pad: .{ left: 14.0,right: 15.0 },gap: 12.0 }) { mut r =>
+            r.canvas("monitor",.{ w: 18.0,h: 18.0 }) { mut ctx,_ =>
+                let pen=ui.canvas.StrokeStyle { width: 1.5,ink: ink(0xc5c5ce) }
+                for y in [3.0f32,14.0f32] { ctx.line(.{ x: 1.0,y },.{ x: 17.0,y },pen) }
+                for x in [1.0f32,17.0f32] { ctx.line(.{ x,y: 3.0 },.{ x,y: 14.0 },pen) }
+                ctx.line(.{ x: 9.0,y: 14.0 },.{ x: 9.0,y: 17.0 },pen)
+                ctx.line(.{ x: 5.0,y: 17.0 },.{ x: 13.0,y: 17.0 },pen)
+            }
+            let short=if name.len()>28 { "${name[0..name.floor_char_boundary(26)]}…" } else { name.clone() }
+            label(mut r,"name",short,13.5,WHITE)
+            r.space()
+            r.canvas("chevron",.{ w: 12.0,h: 12.0 }) { mut ctx,_ =>
+                for x in [1.0f32,11.0f32] { ctx.line(.{ x,y: 4.0 },.{ x: 6.0,y: 9.0 },.{ width: 1.5,ink: ink(MUTED) }) }
+            }
+        }
+    }
+}
+
+fn record_action(mut v: ui.View<Msg>, live: bool) {
+    let text=if live { "Stop recording" } else { "Start recording" }
+    let bg=if live { 0x260c14u32 } else { CRIMSON }
+    let hover=if live { 0x3a121fu32 } else { 0xf22645u32 }
+    let grad=if live {
+        ui.Color.from_rgb(bg,1.0)
+    } else {
+        ui.Color.from_rgb(0xe82442,1.0)
+    }
+    let grad_bot=if live {
+        ui.Color.from_rgb(bg,1.0)
+    } else {
+        ui.Color.from_rgb(0xc21631,1.0)
+    }
+    let style=v.style(.{ gradient: .Some(.{ from: grad,to: grad_bot,vertical: true }),hover_bg: .Some(ink(hover)),border: .Some(ink(if live { CRIMSON } else { 0xf43f5e })),border_w: 1.0,radius: 23.0,color: .Some(ui.Color.clear()) })
+    v.stack("record",.{ h: .Fixed(46.0) }) { mut s =>
+        s.button_box("action",text,.Fill,.Fill,style,if live { .Stop } else { .Work(.Record) })
+        s.row("face",.{ h: .Fill,align: .Center,justify: .Center,gap: 10.0 }) { mut row =>
+            let icon=surface(mut row,WHITE,if live { 2.0 } else { 6.5 })
+            row.row("dot",.{ w: .Fixed(12.0),h: .Fixed(12.0),style: icon }) { mut _dot => }
+            let lbl=row.style(.{ color: .Some(ink(WHITE)),font: .{ size_pt: 14.5,face: ui.FACE_BOLD } })
+            row.text("label",text,lbl)
+        }
+    }
+}
+
+fn recorder(mut v: ui.View<Msg>,b: Studio,width: f32,height: f32) {
+    let live=b.busy==.Record
+    let w=std.num.min(720.0f32,std.num.min(width-486.0,(height-166.0)*1.6))
+    let h=w/1.6
+    v.row("setup",.{ h: .Fill,align: .Center,justify: .Center,gap: 44.0,pad: .{ bottom: 24.0 } }) { mut setup =>
+        let frame=setup.style(.{ bg: .Some(ink(0x000000)),radius: 16.0,clip_children: true,border: .Some(ink(0x1c1c24)),border_w: 1.0 })
+        setup.stack("viewfinder",.{ w: .Fixed(w),h: .Fixed(h),style: frame }) { mut view =>
+            if b.sources {
+                view.scroll("sources",.{ h: .Fill }) { mut sc =>
+                    sc.col("list",.{ gap: 5.0,pad: ui.Insets.all(14.0) }) { mut list =>
+                        label(mut list,"title","Displays and windows",15.0,WHITE)
+                        for i in 0..b.targets.len() {
+                            let active=i==b.target
+                            let item=list.style(.{ bg: .Some(ink(if active { 0x2a0f18 } else { 0x101016 })),hover_bg: .Some(ink(0x1b1b24)),border: .Some(ink(if active { CRIMSON } else { 0x1f1f2a })),border_w: 1.0,radius: 8.0,color: .Some(ink(WHITE)),font: .{ size_pt: 13.0 } })
+                            list.button_box("item$i",b.targets[i].name,.Fill,.Fixed(34.0),item,.Pick(i))
+                        }
+                    }
+                }
+            } else if live && !b.frame.is_none() && b.progress>0 {
+                let vw=std.num.min(w,h*b.live_ratio)
+                view.col("feed",.{ h: .Fill,align: .Center,justify: .Center }) { mut feed =>
+                    feed.image("live",.{ w: vw,h: vw/b.live_ratio },b.frame)
+                }
+            } else {
+                view.image("signal",.{ w,h },b.art)
+                view.canvas("guides",.{ w,h }) { mut ctx,_ =>
+                    for i in 0..4 {
+                        let x=if i%2==0 { 22.0f32 } else { w-22.0 }
+                        let y=if i<2 { 22.0f32 } else { h-22.0 }
+                        let dx=if i%2==0 { 16.0f32 } else { -16.0 }
+                        let dy=if i<2 { 16.0f32 } else { -16.0 }
+                        ctx.line(.{ x,y },.{ x: x+dx,y },.{ width: 1.5,ink: ink(0x5c5c6a) })
+                        ctx.line(.{ x,y },.{ x,y: y+dy },.{ width: 1.5,ink: ink(0x5c5c6a) })
+                    }
+                }
+            }
+        }
+        let card=setup.style(.{ bg: .Some(ink(0x09090d)),radius: 16.0,border: .Some(ink(0x1a1a22)),border_w: 1.0 })
+        setup.col("preferences",.{ w: .Fixed(332.0),style: card,pad: ui.Insets.all(24.0),gap: 11.0 }) { mut form =>
+            if b.busy==.Export {
+                label(mut form,"title","Saving recording",24.0,WHITE)
+                label(mut form,"status","Restoring missed frames",13.5,MUTED)
+            } else if live {
+                let eb=form.style(.{ color: .Some(ink(CRIMSON)),font: .{ size_pt: 10.0,face: ui.FACE_MONO } })
+                form.text("eb","LIVE CAPTURE",eb)
+                label(mut form,"clock",timecode(b.progress),42.0,WHITE)
+                label(mut form,"target",b.targets[b.target].name,13.0,MUTED)
+            } else {
+                let eb=form.style(.{ color: .Some(ink(CRIMSON)),font: .{ size_pt: 10.0,face: ui.FACE_MONO } })
+                form.text("eb","CAPTURE SETUP",eb)
+                label(mut form,"title","New recording",24.0,WHITE)
+                form.spacer("top",.Fill,.Fixed(2.0))
+                label(mut form,"capture","Capture source",12.5,MUTED)
+                source_picker(mut form,b)
+                segment(mut form,8,"Frame rate","30 fps","60 fps",b.fps==60)
+                segment(mut form,9,"Cursor","Custom","System",b.os_cursor)
+                form.row("audio",.{ align: .Center,h: .Fixed(36.0) }) { mut row =>
+                    label(mut row,"label","Audio",13.5,0xc8c8d4)
+                    row.space()
+                    let mode=if b.audio==0 { "Off" } else if b.audio==1 { "Microphone" } else if b.audio==2 { "System" } else { "Mic + system" }
+                    let on=b.audio>0
+                    let astyle=row.style(.{ bg: .Some(ink(if on { 0x2a0f18 } else { 0x0f0f15 })),hover_bg: .Some(ink(if on { 0x3b1522 } else { 0x181822 })),border: .Some(ink(if on { CRIMSON } else { 0x262632 })),border_w: 1.0,color: .Some(ink(WHITE)),radius: 8.0,text_align: .Some(.Center),font: .{ size_pt: 12.0,align: .Center } })
+                    row.button_box("audio",mode,.Fixed(166.0),.Fixed(34.0),astyle,.Cycle(11))
+                }
+                form.row("hud",.{ align: .Center,h: .Fixed(34.0) }) { mut row =>
+                    label(mut row,"label","Shortcut HUD",13.5,0xc8c8d4)
+                    row.space()
+                    switch_control(mut row,7,"Shortcut HUD",b.record_hud)
+                }
+            }
+            form.spacer("space",.Fill,.Fixed(6.0))
+            if b.busy!=.Export { record_action(mut form,live) }
+            if b.note!="" && b.busy==.None { label(mut form,"status",b.note,12.0,0xff7689) }
+        }
+    }
+}

@@ -1,0 +1,59 @@
+namespace lucravex
+
+@tag("ffmpeg")
+@timeout(ms: 30000)
+test "Studio restores middle and final gaps without moving audio at 30 and 60 fps" {
+    provide { std.sys.Host,Windows,StudioHost,ui.WindowHost } {
+        let exe=ffmpeg()?
+        let dir=std.r#test.TempDir.with_prefix("lucravex-sync")?
+        defer dir.close_quiet()
+        let r=ui.app.Runner.open_headless<u64,Msg>()
+        defer r.close()
+        for fps in [30u64,60u64] {
+            let stem=dir.join("clip $fps")?
+            let v=Video { w: 64,h: 36,frames: fps }
+            let gaps: Vec<Gap>=[]
+            assert catch_up(mut gaps,fps/5,400000000,fps,fps)==fps*4/10
+            assert catch_up(mut gaps,fps*9/10,1000000000,fps,fps)==fps
+            let sparse="$stem.sparse.mkv"
+            {
+                start_capture(exe,sparse,v,fps)?
+                defer { let _=Windows.rec_close(1) }
+                for i in 0..fps {
+                    if (i>=gaps[0].start && i<gaps[0].end) || i>=gaps[1].start { continue }
+                    let flash=i>=fps*6/10 && i<fps*7/10
+                    send_frame(Vec.filled(v.w*v.h*4,if flash { 255u8 } else { 0u8 }))?
+                }
+                finish_capture()?
+            }
+            let b=Studio { headless: true,fps,has_audio: true,source: "$stem.source.mkv",
+                video: Video { w: v.w,h: v.h,frames: 60 },end: 60 }
+            restore_ticks(exe,v,sparse,"$stem.partial.mkv",gaps,mut b,mut r)?
+            // Stereo pulses coincide with the flash and extend into the last gap.
+            let pcm=Vec.filled(48000*4,0u8)
+            for i in 0..48000 {
+                if (i>=28800 && i<33600) || (i>=45120 && i<47040) {
+                    let value=if i%96<48 { 64u8 } else { 192u8 }
+                    pcm[i*4+1]=value
+                    pcm[i*4+3]=value
+                }
+            }
+            std.sys.Fs.write("$stem.system.pcm",pcm)?
+            mux_audio(exe,stem,2,v,fps)?
+            let peaks=audio_peaks(exe,b.source,b.video.frames)?
+            assert peaks.len()==128 && peaks[10]==0 && peaks[81]>0 && peaks[123]>0
+            movie(exe,"$stem.mp4",mut b,mut r)?
+            let decode=pipe(exe,["-i","file:$stem.mp4","-map","0:v","-vf","crop=8:8,scale=1:1","-pix_fmt","gray","-f","rawvideo","file:$stem.gray",
+                "-map","0:a","-ac","1","-ar","48000","-f","u8","file:$stem.pcm"],false)?
+            finish(move decode)?
+            let pixels=std.sys.Fs.read("$stem.gray")?
+            let audio=std.sys.Fs.read("$stem.pcm")?
+            assert pixels.len()==60 && audio.len()>=48000
+            for i in 0..60 { assert (pixels[i]>180)==(i>=36 && i<42) }
+            let onset=0u64
+            while onset<48000 && audio[onset]>96 && audio[onset]<160 { onset+=1 }
+            assert onset>=28000 && onset<29600
+            assert audio[46000]<96 || audio[46000]>160
+        }
+    }
+}

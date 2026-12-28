@@ -1,0 +1,23 @@
+namespace lucravex
+
+// Blood 0.0.23 parses string paths with POSIX separators.
+fn media_name(path: str) -> str fails { Invalid } {
+    std.path.file_name(path.replace("\\","/")) ?? fail Invalid { reason: "Invalid media path" }
+}
+
+fn save(v: Video, t: Timeline, media: str, duplicates: u64, native: bool, fps: u64 = 60) needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE project(version INTEGER,media TEXT,width INTEGER,height INTEGER,fps INTEGER,frames INTEGER,duplicates INTEGER,native_cursor INTEGER); CREATE TABLE events(ms INTEGER,x INTEGER,y INTEGER,flags INTEGER); CREATE TABLE keyframes(start_ms INTEGER,last_ms INTEGER,x REAL,y REAL); CREATE TABLE idle(start_ms INTEGER,end_ms INTEGER);")?
+    let os_cursor = if native { 1i64 } else { 0i64 }
+    sql.tx_write { mut tx =>
+        let _ = tx.exec(sql"INSERT INTO project VALUES(1,$media,${v.w.to_i64()},${v.h.to_i64()},${fps.to_i64()},${v.frames.to_i64()},${duplicates.to_i64()},$os_cursor)")?
+        for e in t.events {
+            let _ = tx.exec(sql"INSERT INTO events VALUES(${e.ms.to_i64()},${e.x.to_i64()},${e.y.to_i64()},${e.flags.to_i64()})")?
+        }
+        for k in t.keys {
+            let _ = tx.exec(sql"INSERT INTO keyframes VALUES(${k.start.to_i64()},${k.last.to_i64()},${k.x},${k.y})")?
+        }
+        for gap in t.idle {
+            let _ = tx.exec(sql"INSERT INTO idle VALUES(${gap.start.to_i64()},${gap.end.to_i64()})")?
+        }
+    }?
+}

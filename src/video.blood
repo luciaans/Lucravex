@@ -1,0 +1,157 @@
+namespace lucravex
+
+@derive(Copy)
+struct Video { w: u64, h: u64, frames: u64 }
+
+fn ffmpeg() -> str needs { std.sys.Env, std.sys.Process } fails { Invalid } {
+    let path = std.os.env("LUCRAVEX_FFMPEG") ?? ""
+    let exe = if path == "" { "ffmpeg.exe" } else { path.clone() }
+    try {
+        let _ = std.sys.Process.run(std.sys.argv_command([exe.clone(), "-version"]))?
+    } catch {
+        _ => fail Invalid { reason: "Cannot run $exe. Install FFmpeg and add it to PATH or set LUCRAVEX_FFMPEG to ffmpeg.exe." },
+    }
+    exe
+}
+
+fn pipe(exe: str, args: Vec<str>, reading: bool) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.argv_command([exe.clone(), "-nostdin", "-v", "error", "-n"])
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Inherit
+    if !reading { options.stdout = .Null }
+    std.sys.spawn_io(cmd, options)?
+}
+
+fn encoder(exe: str, v: Video, file: str, fps: u64 = 60, audio: str = "") -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let args: Vec<str> = ["-f","rawvideo","-pix_fmt","rgba","-video_size","${v.w}x${v.h}","-framerate","$fps","-i","pipe:0"]
+    if audio!="" {
+        for arg in ["-f","flac","-i","file:$audio","-map","0:v","-map","1:a","-c:a","aac","-b:a","192k"] { args.push(arg.clone()) }
+    } else { args.push("-an") }
+    if file.ends_with(".mp4") {
+        for arg in ["-vf","pad=ceil(iw/2)*2:ceil(ih/2)*2","-c:v","libx264","-preset","veryfast","-pix_fmt","yuv420p","-movflags","+faststart"] { args.push(arg.clone()) }
+    } else {
+        for arg in ["-vf","fps=30","-loop","0"] { args.push(arg.clone()) }
+    }
+    args.push("file:$file")
+    pipe(exe, args, false)?
+}
+
+fn finish(move child: std.sys.IoChild) needs { std.sys.Process } fails { std.sys.IoError, Invalid } {
+    let status = child.close_exit()?
+    require(status == .Code { code: 0 }, "FFmpeg failed: $status")?
+}
+
+// Missed ticks belong to the preceding image. Never spend capture time feeding
+// those copies back into an already saturated pipe.
+fn catch_up(mut gaps: Vec<Gap>,next: u64,elapsed: u64,limit: u64,fps: u64=60) -> u64 {
+    let due=std.num.clamp(elapsed*fps/1000000000,next,limit)
+    if due>next { gaps.push(Gap { start: next,end: due }) }
+    due
+}
+
+fn record_frames(v: Video, p: Plan, mut t: Timeline, mut state: Recorder,mut gaps: Vec<Gap>) -> u64
+    needs { Windows, Source, std.sys.Clock, std.sys.Stdio } fails { Invalid } {
+    let pixels = Vec.filled(v.w*v.h*4, 0u8)
+    let start = std.sys.Clock.now()
+    while !sample(start,0,mut pixels,mut t,p.zoom)? {
+        require(std.sys.Clock.now()-start < 5000000000, "No capture frame within 5 seconds")?
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    let epoch = std.sys.Clock.now()
+    let duplicates = 0u64
+    let missed = 0u64
+    while state.frames < v.frames {
+        if state.frames > 0 {
+            let due=catch_up(mut gaps,state.frames,std.sys.Clock.now()-epoch,v.frames)
+            while state.frames<due { advance(mut state,.Frame,v.frames)?; missed+=1 }
+            if state.frames==v.frames { break }
+            if !sample(epoch,state.frames,mut pixels,mut t,p.zoom)? { duplicates += 1 }
+        }
+        send_frame(pixels)?
+        advance(mut state,.Frame,v.frames)?
+    }
+    if missed>0 { std.sys.Stdio.eprintln("Missed $missed capture deadlines. Restoring skipped ticks after capture.") }
+    mark_idle(mut t,p.seconds*1000)
+    advance(mut state,.Stop,v.frames)?
+    duplicates+missed
+}
+
+fn start_capture(exe: str,file: str,v: Video,fps: u64) needs { Windows } fails { Invalid } {
+    require(Windows.rec_open(exe,file,v.w,v.h,fps)!=0,"Cannot launch FFmpeg capture")?
+}
+
+fn send_frame(pixels: [u8]) needs { Windows } fails { Invalid } {
+    require(Windows.rec_write(pixels)!=0,"FFmpeg capture write failed")?
+}
+
+fn finish_capture() needs { Windows } fails { Invalid } {
+    require(Windows.rec_close(0)!=0,"FFmpeg capture failed. Check disk space and libx264rgb support.")?
+}
+
+fn read_rgba(mut reader: std.sys.IoChild,mut bytes: std.bytes.Bytes,length: u64,i: u64) fails { Invalid,std.sys.IoError } {
+    while bytes.len() < length {
+        let n = reader.read_stdout_within(mut bytes,30000000000)?
+        require(n>0, "Truncated source at frame $i")?
+    }
+}
+
+fn consume_rgba(mut bytes: std.bytes.Bytes,length: u64) {
+    let extra = bytes.view_of()[length..bytes.len()].to_vec()
+    bytes.clear()
+    bytes.push_bytes(extra)
+}
+
+fn restore_ticks(exe: str,v: Video,source: str,dest: str,gaps: Vec<Gap>,mut b: Studio,mut r: ui.app.Runner<u64,Msg>)
+    needs { Windows,std.sys.Process,ui.WindowHost } fails { Invalid,std.sys.IoError } {
+    start_capture(exe,dest,v,b.fps)?
+    defer { let _=Windows.rec_close(1) }
+    let reader=pipe(exe,["-i","file:$source","-f","rawvideo","-pix_fmt","rgba","pipe:1"],true)?
+    let length=v.w*v.h*4
+    let bytes=std.bytes.Bytes.with_capacity(length+65536)
+    let gap=0u64
+    try {
+        for i in 0..v.frames {
+            if gap<gaps.len() && i>=gaps[gap].start {
+                if i+1==gaps[gap].end { gap+=1 }
+            } else {
+                if i>0 { consume_rgba(mut bytes,length) }
+                read_rgba(mut reader,mut bytes,length,i)?
+            }
+            send_frame(bytes.view_of()[0..length])?
+            if !b.headless && i%3==0 {
+                b.progress=(i+1)*100/v.frames
+                require(turn(mut b,mut r) && !b.cancel,"Finalization cancelled. Partial recording retained.")?
+            }
+        }
+    } catch { e => { reader.abort(); fail e } }
+    finish(move reader)?
+    finish_capture()?
+}
+
+fn export_frames(v: Video, t: Timeline, native: bool, mut reader: std.sys.IoChild, mut writer: std.sys.IoChild)
+    needs { StudioHost } fails { Invalid, std.sys.IoError } {
+    let length = v.w*v.h*4
+    let bytes = std.bytes.Bytes.with_capacity(length+65536)
+    let pixels = Vec.filled(length,0u8)
+    let motion = Motion {}
+    for i in 0..v.frames {
+        read_rgba(mut reader,mut bytes,length,i)?
+        render(v,t,i,native,mut motion,bytes.view_of(),mut pixels)
+        writer.write_all(pixels)?
+        consume_rgba(mut bytes,length)
+    }
+}
+
+fn export_video(exe: str, v: Video, t: Timeline, native: bool, source: str, dest: str)
+    needs { StudioHost, std.sys.Process } fails { Invalid, std.sys.IoError } {
+    let reader = pipe(exe, ["-i","file:$source","-f","rawvideo","-pix_fmt","rgba","pipe:1"], true)?
+    let writer = try { encoder(exe,v,dest)? } catch {
+        e => { reader.abort(); fail e },
+    }
+    try { export_frames(v,t,native,mut reader,mut writer)? } catch {
+        e => { reader.abort(); writer.abort(); fail e },
+    }
+    try { finish(move reader)? } catch { e => { writer.abort(); fail e } }
+    finish(move writer)?
+}

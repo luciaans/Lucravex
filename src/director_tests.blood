@@ -1,0 +1,63 @@
+namespace lucravex
+
+fn fixture_response() -> str {
+    r#"{"trim":{"start_ms":0,"end_ms":1500},"cut_ranges":[{"start_ms":500,"end_ms":750}],"zoom_keyframes":[{"at_ms":100,"x":0.5,"y":0.4,"zoom":2}],"speed_ramps":[{"start_ms":1000,"end_ms":1500,"from_speed":2,"to_speed":2}],"callouts":[{"start_ms":100,"end_ms":450,"text":"Demo"}]}"#
+}
+
+layer ScriptDirector: Director {
+    fn start(id: u64,request: str) -> bool {
+        id<5 && request.contains("duration_ms") && !request.contains(".mkv") && !request.contains(".bf")
+    }
+    fn poll(mut out: [u8],expired: bool) -> i32 {
+        assert !expired
+        let bytes=std.bytes.of_str(fixture_response())
+        for i in 0..bytes.len() { out[i]=bytes[i] }
+        bytes.len().to_i32()
+    }
+    fn close() {}
+}
+
+test "five director IDs, trim and retime, discard or apply then undo" {
+    provide { std.sys.Clock.Test,ScriptDirector,ui.WindowHost } {
+        let r=ui.app.Runner.open_headless<u64,Msg>()
+        defer r.close()
+        let b=Studio { video: Video { w: 640,h: 360,frames: 120 },end: 120,headless: true,path: "private.bf",source: "private.mkv" }
+        let cmds=ui.Cmds.new<Msg>()
+        for i in 0..5 {
+            direct(i,mut b,mut r)?
+            assert b.pending && b.end==90 && b.timeline.keys[0].zoom==2.0
+            assert frame_weight(b.effects,600)==0.0 && frame_weight(b.effects,1250)==0.5
+            if i>0 { respond(mut b,.Apply,mut cmds); assert !b.pending && b.end==90 }
+            respond(mut b,.Restore,mut cmds)
+            assert !b.pending && b.end==120 && b.timeline.keys.is_empty()
+        }
+    }
+}
+
+test "director revisions survive save and reload with zoom strength and source timing" {
+    provide { std.sys.Clock.Test,std.sys.MemFs,sql.sqlite.Memory } {
+        let b=Studio { video: Video { w: 640,h: 360,frames: 120 },end: 120 }
+        std.sys.write_text("scene.source.mkv","fixture")?
+        save(b.video,b.timeline,"scene.source.mkv",0,false)?
+        let p=proposal(fixture_response(),0,2000,1)?
+        stage_revision(mut b,move p)
+        let cmds=ui.Cmds.new<Msg>()
+        respond(mut b,.Apply,mut cmds)
+        store_edits(b)?
+        let reopened=Studio {}
+        load_project(mut reopened,"scene.bf")?
+        assert reopened.end==90 && reopened.timeline.keys[0].zoom==2.0
+        assert frame_weight(reopened.effects,510)==0.0 && frame_weight(reopened.effects,1400)==0.5
+        assert !reopened.pending && !reopened.has_audio
+    }
+}
+
+test "reject malformed, duplicate, unsafe or conflicting edits" {
+    let input=fixture_response()
+    let valid=r#"{"trim":null,"cut_ranges":[],"zoom_keyframes":[],"speed_ramps":[],"callouts":[]}"#
+    let _=proposal(valid,0,2000,0)?
+    for bad in ["$input extra",input.replace("500,","3000,"),input.replace("Demo"," "),input.replace("0.4","1.4"),input.replace("100,","550,"),input.replace("0.5",r#"0.5,"x":0.1"#),input.replace("0.5",r#"0.5,"extra":0"#),valid.replace(r#""trim":null,"#,""),input.replace("2}","0}")] {
+        let accepted=try { let _=proposal(bad,0,2000,1)?; true } catch { Invalid { .. } => false }
+        assert !accepted
+    }
+}

@@ -1,0 +1,228 @@
+namespace lucravex
+
+// The first frame creates the window. Measuring labels here caches fallback
+// widths before we can register Inter on the new window handle.
+fn startup_frame(_id: u64,_b: Studio,mut v: ui.View<Msg>) {
+    let bg=surface(mut v,0x141416,0.0)
+    v.col("startup",.{ h: .Fill,style: bg }) { mut _page => }
+}
+
+fn load_typefaces(host: u64) needs { StudioHost,ui.WindowHost } {
+    let path=Vec.filled(1024,0u8)
+    for i in 0..3 {
+        let n=StudioHost.font_path(i.to_i32(),mut path)
+        let face=ui.FACE_USER.to_u64()+i
+        if n<=0 || ui.WindowHost.font(host,face,path.view_of()[0..n.to_u64()],i)==0 {
+            let _=ui.WindowHost.font(host,face,std.bytes.of_str("Segoe UI"),i)
+        }
+    }
+}
+
+fn list_sources(mut b: Studio) needs { StudioHost } {
+    let old=if b.target<b.targets.len() { b.targets[b.target].window } else { 0u64 }
+    b.targets=[Target { name: "Primary display" }]
+    let count=StudioHost.monitors()
+    if count>1 { for i in 1..=count { b.targets.push(Target { name: "Display $i",display: i }) } }
+    if old>0 || b.target>=b.targets.len() { b.target=std.u64.MAX }
+    let bytes=Vec.filled(1024,0u8)
+    for i in 0..StudioHost.sources() {
+        let id=StudioHost.title(i,mut bytes)
+        if id==0 { continue }
+        let n=0u64
+        while n<bytes.len() && bytes[n]!=0 { n+=1 }
+        let name=std.text.from_utf8_slice(bytes.view_of()[0..n]) ?? continue
+        if id==old { b.target=b.targets.len() }
+        b.targets.push(Target { name,window: id })
+    }
+}
+
+fn bitmap(host: u64, path: str, side: u64) -> ui.ImageId needs { StudioHost,ui.WindowHost } {
+    let pixels=Vec.filled(side*side*4,0u8)
+    if StudioHost.bitmap(path,mut pixels,side.to_i32())==0 { return ui.ImageId.none() }
+    ui.ImageId { raw: ui.WindowHost.image(host,0,pixels,side,side).to_u32() }
+}
+
+fn dialog(kind: i32) -> str needs { StudioHost } fails { Invalid } {
+    let bytes=Vec.filled(131072,0u8)
+    let n=StudioHost.dialog(kind,mut bytes)
+    require(n>=0,"Windows file dialog failed")?
+    std.text.from_utf8_slice(bytes.view_of()[0..n.to_u64()]) ?? fail Invalid { reason: "Invalid path" }
+}
+
+fn dispatch(mut b: Studio,mut r: ui.app.Runner<u64,Msg>,mut startup: str,mut exe: str)
+    needs { Director,StudioHost,ui.WindowHost,Windows,Source,std.sys.Env,std.sys.Process,std.sys.Clock,std.sys.Fs }
+    fails { Invalid,std.sys.IoError,sql.Error } {
+    let job=b.job
+    b.job=.None
+    if job==.Director {
+        b.busy=.Director; b.cancel=false
+        let id=b.dock.ids[b.dock.provider]
+        direct(id,mut b,mut r)?
+        b.busy=.None
+    }
+    if job==.Refresh { list_sources(mut b); return }
+    if job==.ClearRecent { let _ = save_recent(b.recent); return }
+    if job==.SavePresets { let _ = save_presets(b.presets); return }
+    if job==.Attach {
+        require(b.dock.images.len()<6,"Up to six attachments")?
+        let path=dialog(1)?
+        if path=="" { return }
+        let id=bitmap(r.window_handle(1),path,512)
+        require(!id.is_none(),"Unsupported image")?
+        b.dock.images.push(id)
+        return
+    }
+    if job==.Wallpaper {
+        let path=dialog(1)?
+        if path=="" { return }
+        require(std.sys.Fs.exists(path)?,"Image not found")?
+        checkpoint(mut b)
+        b.wallpaper=path
+        if b.end>0 && !b.setup { b.dirty=true }
+        b.note="Wallpaper applied"
+        return
+    }
+    if job==.Open {
+        let path=if !b.open_target.is_empty() {
+            let p=b.open_target.clone()
+            b.open_target=""
+            p
+        } else if startup!="" { startup.clone() } else { dialog(0)? }
+        startup=""
+        if path=="" { return }
+        if path.ends_with(".bf") {
+            require(std.sys.Fs.exists(path)?,"Project not found")?
+            provide { sql.sqlite.Open(path,.{}) } { load_project(mut b,path)? }
+            remember_project(mut b)
+        } else if is_importable_video(path) {
+            require(std.sys.Fs.exists(path)?,"Video file not found")?
+            if exe.is_empty() { exe=ffmpeg()? }
+            b.note="Importing video..."
+            let bf=import_video(exe,path)?
+            provide { sql.sqlite.Open(bf,.{}) } { load_project(mut b,bf)? }
+            remember_project(mut b)
+            b.note="Imported video"
+        } else {
+            fail Invalid { reason: "Select a .bf project or MP4/MKV/MOV/WebM video" }
+        }
+    }
+    if job==.Save {
+        require(!b.path.is_empty() && std.sys.Fs.exists(b.path)?,"Open a project first")?
+        provide { sql.sqlite.Open(b.path,.{}) } { store_edits(b)? }
+        b.file_stamp=project_stamp(b.path)
+        b.note="Project saved"
+    }
+    if job==.Export { require(b.end>b.first,"Open a project to export")? }
+    if job==.Record || job==.Export || (b.end>0 && (b.seek || b.dirty || b.playing)) {
+        if exe.is_empty() { exe=ffmpeg()? }
+        if b.has_audio && b.peaks.is_empty() && (job==.None || job==.Open) && !b.source.is_empty() {
+            b.peaks=audio_peaks(exe,b.source,b.video.frames) ?? [0u8]
+        }
+        if job==.Record || job==.Export {
+            let path=dialog(if job==.Record { 2 } else if b.gif { 4 } else { 3 })?
+            if path=="" { return }
+            b.busy=job; b.progress=0; b.cancel=false
+            if job==.Record {
+                record_studio(exe,path,mut b,mut r)?
+                if b.end>0 { b.home=false; remember_project(mut b) }
+            }
+            else { movie(exe,path,mut b,mut r)? }
+        } else { preview(exe,mut b,mut r)? }
+    }
+}
+
+fn studio(path: str) -> u8 needs { Director,std.sys.Env,std.sys.Process,std.sys.Clock,std.sys.Stdio,std.sys.Fs,Windows,Source,ui.WindowHost,StudioHost } {
+        let r=ui.app.Runner.open<u64,Msg>()
+        defer r.close()
+        let b=Studio {}
+        b.recent=load_recent()
+        b.presets=load_presets()
+        list_sources(mut b)
+        let names: Vec<str> = ["Claude CLI","OpenCode","Codex CLI","Gemini CLI","Ollama (Local)"]
+
+        for i in 0..names.len() {
+            let status=StudioHost.provider(i)
+            if status==2 { b.dock.provider=b.dock.providers.len() }
+            if status!=0 { b.dock.ids.push(i); b.dock.providers.push(names[i].clone()) }
+        }
+        if !r.next(mut b,shell,startup_frame,respond) || !r.is_open(1) {
+            std.sys.Stdio.eprintln("Cannot open Direct3D 12 studio")
+            return 1
+        }
+        let host=r.window_handle(1)
+        load_typefaces(host)
+        StudioHost.icon()
+        b.art=viewfinder(host)
+        let art=bitmap(host,"home",768)
+        b.home_art=if art.is_none() { b.art } else { art }
+        let hero=bitmap(host,"hero",768)
+        b.hero_art=if hero.is_none() { b.home_art } else { hero }
+        let card2=bitmap(host,"card2",768)
+        b.card2_art=if card2.is_none() { b.home_art } else { card2 }
+        let card3=bitmap(host,"card3",768)
+        b.card3_art=if card3.is_none() { b.art } else { card3 }
+        let exe=""
+        let startup=path.clone()
+        b.mcp_online=StudioHost.mcp_status()!=0
+        if !path.is_empty() { b.home=false; b.job=.Open }
+        r.invalidate(1)
+        while r.next(mut b,shell,draw,respond) && r.is_open(1) {
+            if !b.dock.release.is_none() {
+                let _=ui.WindowHost.release_image(host,b.dock.release.raw.to_u64())
+                b.dock.release=ui.ImageId.none()
+            }
+            if b.busy==.None && b.job==.None && !b.playing {
+                let now=std.sys.Clock.now()
+                if now>=b.last_poll+350000000 {
+                    b.last_poll=now
+                    let online=StudioHost.mcp_status()!=0
+                    if online!=b.mcp_online {
+                        b.mcp_online=online
+                        r.invalidate(1)
+                    }
+                    if !b.path.is_empty() && b.end>0 && !b.home && !b.setup {
+                        let stamp=project_stamp(b.path)
+                        if stamp!=0 && stamp!=b.file_stamp {
+                            let prev_at=b.at
+                            let old_keys=b.timeline.keys.clone()
+                            let reload_path=b.path.clone()
+                            try {
+                                provide { sql.sqlite.Open(reload_path,.{}) } { load_project(mut b,reload_path)? }
+                                let focus_idx=b.timeline.keys.len()
+                                for i in 0..b.timeline.keys.len() {
+                                    if i>=old_keys.len() || b.timeline.keys[i].start!=old_keys[i].start || b.timeline.keys[i].zoom!=old_keys[i].zoom || b.timeline.keys[i].x!=old_keys[i].x {
+                                        focus_idx=i
+                                        break
+                                    }
+                                }
+                                if focus_idx<b.timeline.keys.len() {
+                                    b.selected=focus_idx
+                                    b.at=std.num.clamp(b.timeline.keys[focus_idx].start*60/1000,b.first,if b.end>0 { b.end-1 } else { 0 })
+                                } else {
+                                    b.at=std.num.clamp(prev_at,b.first,if b.end>0 { b.end-1 } else { 0 })
+                                }
+                                b.sync_flash=30
+                                b.note="MCP synced live"
+                                r.invalidate(1)
+                            } catch {
+                                Invalid { .. } => { b.last_poll=now },
+                                std.sys.IoError { .. } => { b.last_poll=now },
+                                e => { std.sys.Stdio.eprintln("Live sync retry: $e"); b.last_poll=now },
+                            }
+                        }
+                    }
+                }
+            }
+            if b.job==.None && !(b.end>0 && (b.dirty || b.seek || b.playing)) { continue }
+            try { dispatch(mut b,mut r,mut startup,mut exe)? } catch {
+                Invalid { reason } => { std.sys.Stdio.eprintln(reason); b.note=reason.clone(); b.seek=false; b.dirty=false; b.playing=false },
+                std.sys.IoError { kind,.. } => { b.note="File or encoder error: $kind"; b.seek=false; b.dirty=false; b.playing=false },
+                e => { b.note="Project error: $e"; b.playing=false },
+            }
+            if b.busy==.Record && !b.seek && b.end>0 { b.seek=true }
+            b.busy=.None
+            if !r.is_open(1) { break }
+            r.invalidate(1)
+        }
+        0
+}

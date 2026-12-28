@@ -1,0 +1,397 @@
+namespace lucravex
+
+test "Windows media paths are portable project-relative names" {
+    assert media_name(r#"C:\Users\Demo User\capture.source.mkv"#)?=="capture.source.mkv"
+    assert media_name("captures/demo.source.mkv")?=="demo.source.mkv"
+}
+
+test "editor preserves sorted zoom anchors and trim when reopening" {
+    provide { std.sys.Clock.Test,std.sys.MemFs,sql.sqlite.Memory } {
+        let b=Studio {}
+        b.video=Video { w: 640,h: 360,frames: 180 }
+        b.end=180
+        b.at=60
+        edit_key(mut b,.Add)
+        b.at=30
+        edit_key(mut b,.Add)
+        edit_key(mut b,.Add)
+        assert b.timeline.keys.len()==2 && b.selected==0
+        for _ in 0..5 { edit_key(mut b,.Shift(true)) }
+        assert b.timeline.keys[0].start==999
+        edit_key(mut b,.Pan { x: 0.25,y: 0.75 })
+        b.look.ratio=2
+        b.first=15; b.end=155
+        std.sys.write_text("scene.source.mkv","fixture")?
+        save(b.video,b.timeline,"scene.source.mkv",0,false)?
+        store_edits(b)?
+        let reopened=Studio {}
+        load_project(mut reopened,"scene.bf")?
+        assert reopened.first==15 && reopened.end==155 && reopened.look.ratio==2
+        assert reopened.timeline.keys.len()==2 && reopened.timeline.keys[0].x==160.0
+        edit_key(mut reopened,.Delete)
+        assert reopened.timeline.keys.len()==1
+    }
+}
+
+test "timeline drag respects adjacent clicks, cancellation and saved zoom" {
+    provide { std.sys.Clock.Test,std.sys.MemFs,sql.sqlite.Memory } {
+        let b=Studio { video: Video { w: 640,h: 360,frames: 120 },end: 120,at: 30 }
+        let cmds=ui.Cmds.new<Msg>()
+        b.timeline.keys=[Focus { start: 100,last: 700,x: 42.0,y: 60.0 }]
+        respond(mut b,.Add,mut cmds)
+        assert b.selected==1 && b.timeline.keys[0].last==499
+        respond(mut b,.Grab(0),mut cmds)
+        respond(mut b,.Drop { at: 0.9,done: true },mut cmds)
+        assert b.timeline.keys[0].start==100 && b.timeline.keys[0].last==499
+        respond(mut b,.Grab(1),mut cmds)
+        respond(mut b,.Drop { at: 0.8,done: false },mut cmds)
+        assert b.at==96
+        respond(mut b,.Handle(0),mut cmds)
+        assert b.at==30 && b.timeline.keys[1].start==500
+        respond(mut b,.Grab(1),mut cmds)
+        respond(mut b,.Drop { at: 0.75,done: true },mut cmds)
+        respond(mut b,.Strength(true),mut cmds)
+        assert b.at==90 && b.edge==0 && zoom_label(b.timeline.keys[1].zoom)=="1.75×"
+        std.sys.write_text("scene.source.mkv","fixture")?
+        save(b.video,b.timeline,"scene.source.mkv",0,false)?
+        store_edits(b)?
+        let reopened=Studio {}
+        load_project(mut reopened,"scene.bf")?
+        assert reopened.timeline.keys[1].zoom==1.75 && reopened.timeline.keys[1].start==1500
+        for _ in 0..30 { edit_key(mut reopened,.Strength(true)) }
+        assert reopened.timeline.keys[0].zoom==3.0
+        for _ in 0..30 { edit_key(mut reopened,.Strength(false)) }
+        assert reopened.timeline.keys[0].zoom==1.0
+    }
+}
+
+test "single frame transport stays inside trim and pauses playback" {
+    let b=Studio { first: 58,end: 61,at: 59,playing: true }
+    let cmds=ui.Cmds.new<Msg>()
+    for _ in 0..3 { respond(mut b,.Step(true),mut cmds) }
+    assert b.at==60 && !b.playing && precise_time(b.at)=="0:01:00"
+    for _ in 0..3 { respond(mut b,.Step(false),mut cmds) }
+    assert b.at==58 && precise_time(b.at)=="0:00:58"
+}
+
+test "composition fits portrait, square and widescreen without stretching" {
+    provide { StudioHost } {
+        let b=Studio {}
+        b.video=Video { w: 640,h: 360,frames: 180 }
+        for i in 0..4 {
+            b.look.ratio=i.to_u8()
+            let c=composition(b,true)
+            assert c.inner.w<=c.canvas.w && c.inner.h<=c.canvas.h
+            assert std.f64.abs(c.inner.w.to_f64()/c.inner.h.to_f64()-16.0/9.0)<0.02
+            assert c.rounded[0]>0 && c.background.len()==c.canvas.w*c.canvas.h*4
+        }
+    }
+}
+
+test "dock spring overshoots then settles and attachment tray retracts" {
+    let d=Dock {}
+    d.expanded=true
+    d.images.push(ui.ImageId { raw: 1 })
+    let peak=0.0f32
+    for i in 1..80 {
+        animate_dock(mut d,i*16)
+        peak=std.num.max(peak,d.amount)
+    }
+    assert peak>1.0 && peak<1.1 && d.amount==1.0 && d.tab>67.0
+    d.expanded=false
+    d.images.clear()
+    for i in 80..160 { animate_dock(mut d,i*16) }
+    assert d.amount==0.0 && d.tab<0.1
+}
+
+test "audio preview uses the export sample schedule across cuts and ramps" {
+    let p=proposal(fixture_response(),0,2000,1)?
+    let effects: Option<Proposal> = .Some(move p)
+    let credit=0.0f64
+    let sent=0u64
+    for i in 0..90 {
+        let count=sample_count(mut credit,frame_weight(effects,i*1000/60))
+        if i>=30 && i<45 { assert count==0 }
+        if i>=60 { assert count==400 }
+        sent+=count
+    }
+    assert sent==48000 && credit==0.0
+    for _ in 0..300 { sent+=sample_count(mut credit,1.0/3.0) }
+    assert sent==128000
+    assert sample_count(mut credit,2.0)==1600
+}
+
+test "preview mute preserves source audio and the playhead" {
+    let b=Studio { has_audio: true,playing: true,at: 45,first: 15,end: 100,pending: true }
+    let cmds=ui.Cmds.new<Msg>()
+    respond(mut b,.Mute,mut cmds)
+    assert b.muted && b.has_audio && b.playing && b.seek && b.at==45
+    respond(mut b,.Play,mut cmds)
+    b.seek=false
+    respond(mut b,.Mute,mut cmds)
+    assert !b.muted && !b.playing && !b.seek && b.at==45
+    b.has_audio=false
+    respond(mut b,.Mute,mut cmds)
+    assert !b.muted
+}
+
+test "playback keeps trimmed bounds and limits catch-up after a stall" {
+    assert playback_index(60,62,180,100000000)==66
+    assert playback_index(60,62,180,0)==62
+    assert playback_index(60,62,180,6000000000)==67
+    assert playback_index(60,178,180,6000000000)==179
+}
+
+test "new recording preferences do not change the active edit" {
+    let b=Studio {}
+    let cmds=ui.Cmds.new<Msg>()
+    b.end=180; b.at=62; b.playing=true
+    respond(mut b,.Setup,mut cmds)
+    assert b.setup && !b.playing
+    respond(mut b,.Cycle(7),mut cmds)
+    respond(mut b,.Cycle(8),mut cmds)
+    respond(mut b,.Cycle(9),mut cmds)
+    assert b.audio==0
+    for i in 1..5 {
+        respond(mut b,.Cycle(11),mut cmds)
+        assert b.audio==i%4
+    }
+    assert !b.record_hud && b.fps==30 && b.os_cursor
+    respond(mut b,.Setup,mut cmds)
+    assert !b.setup && b.at==62 && b.end==180 && b.look.hud && !b.dirty
+}
+
+test "studio transport clamps trim handles and releases the playhead" {
+    let b=Studio {}
+    let cmds=ui.Cmds.new<Msg>()
+    b.video=Video { w: 640,h: 360,frames: 120 }
+    b.end=120
+    respond(mut b,.Handle(1),mut cmds)
+    respond(mut b,.Seek(0.25),mut cmds)
+    respond(mut b,.Handle(2),mut cmds)
+    respond(mut b,.Seek(0.75),mut cmds)
+    respond(mut b,.Scrub(0.5),mut cmds)
+    assert b.first==30 && b.end==90 && b.at==60
+    respond(mut b,.Handle(1),mut cmds)
+    respond(mut b,.Seek(1.0),mut cmds)
+    assert b.first==89 && b.end==90
+}
+
+test "prompt edits stay local, preserve line breaks and stop immediately" {
+    let b=Studio {}
+    let cmds=ui.Cmds.new<Msg>()
+    b.dock.providers=["Local"]; b.end=60
+    respond(mut b,.Expand(ui.Id.root()),mut cmds)
+    respond(mut b,.Text { index: 0,value: "first" },mut cmds)
+    respond(mut b,.Line(ui.Id.root()),mut cmds)
+    respond(mut b,.Text { index: 1,value: "second" },mut cmds)
+    respond(mut b,.Collapse,mut cmds)
+    assert b.dock.expanded && std.text.join(b.dock.lines,"\n")=="first\nsecond"
+    respond(mut b,.Send,mut cmds)
+    assert b.job==.Director
+    b.busy=.Director
+    respond(mut b,.Send,mut cmds)
+    assert b.cancel && b.timeline.keys.is_empty()
+    b.busy=.None
+    respond(mut b,.Effort,mut cmds)
+    assert b.dock.effort==2
+    respond(mut b,.Effort,mut cmds)
+    assert b.dock.effort==0
+    b.dock.images.push(ui.ImageId { raw: 7 })
+    respond(mut b,.Preview(0),mut cmds)
+    respond(mut b,.Remove(0),mut cmds)
+    assert b.dock.modal==6 && b.dock.images.is_empty() && b.dock.release.raw==7
+}
+
+test "home screen transitions cleanly between home, recorder, editor and recent projects" {
+    let b=Studio {}
+    let cmds=ui.Cmds.new<Msg>()
+    assert b.home
+    respond(mut b,.GoRecord,mut cmds)
+    assert !b.home && b.setup && b.job==.Refresh
+    respond(mut b,.Home,mut cmds)
+    assert b.home && !b.setup
+    b.end=180
+    respond(mut b,.Resume,mut cmds)
+    assert !b.home && !b.setup
+    respond(mut b,.Home,mut cmds)
+    assert b.home
+    b.recent=[RecentProject { name: "demo.bf", path: "C:\\temp\\demo.bf", w: 1920, h: 1080, frames: 180 }]
+    respond(mut b,.OpenRecent(0),mut cmds)
+    assert b.open_target=="C:\\temp\\demo.bf" && b.job==.Open
+    respond(mut b,.ClearRecent,mut cmds)
+    assert b.recent.is_empty() && b.job==.ClearRecent
+}
+
+test "studio tabs, look presets, inset, quality and bilinear zoom persist" {
+    provide { std.sys.Clock.Test,std.sys.MemFs,sql.sqlite.Memory } {
+        let b=Studio { video: Video { w: 640,h: 360,frames: 180 },end: 180 }
+        let cmds=ui.Cmds.new<Msg>()
+        respond(mut b,.Tab(2),mut cmds)
+        respond(mut b,.Tab(5),mut cmds)
+        assert b.tab==2
+        respond(mut b,.SetTheme(3),mut cmds)
+        respond(mut b,.SetRatio(2),mut cmds)
+        respond(mut b,.SetStyle(0),mut cmds)
+        respond(mut b,.SetQuality(1),mut cmds)
+        respond(mut b,.Cycle(12),mut cmds)
+        respond(mut b,.Adjust { index: 2,more: true },mut cmds)
+        respond(mut b,.Adjust { index: 2,more: false },mut cmds)
+        respond(mut b,.Adjust { index: 12,more: true },mut cmds)
+        respond(mut b,.Cycle(13),mut cmds)
+        assert b.look.theme==3 && b.look.ratio==2 && b.look.style==0 && b.look.quality==1 && b.look.inset==8 && b.look.hide_idle
+        respond(mut b,.SetSlider { index: 2, ratio: 1.0 },mut cmds)
+        assert b.look.padding==14
+        respond(mut b,.ResetSlider(2),mut cmds)
+        assert b.look.padding==6
+        respond(mut b,.RandomTheme,mut cmds)
+        assert b.look.theme!=3 && b.look.theme<8
+        respond(mut b,.SetTheme(3),mut cmds)
+        respond(mut b,.JumpEdge(true),mut cmds)
+        assert b.at==179 && b.seek
+        respond(mut b,.Cycle(14),mut cmds)
+        assert b.look.speed==2 && speed_label(b.look.speed)=="1.25×" && clip_speed(b.look.speed)==1.25
+        assert effective_weight(b,0)==0.8
+        respond(mut b,.SavePreset,mut cmds)
+        assert b.presets.len()==1 && b.job==.SavePresets
+        std.sys.write_text("scene.source.mkv","fixture")?
+        save(b.video,b.timeline,"scene.source.mkv",0,false)?
+        store_edits(b)?
+        let reopened=Studio {}
+        load_project(mut reopened,"scene.bf")?
+        assert reopened.look.theme==3 && reopened.look.inset==8 && reopened.look.style==0 && reopened.look.hide_idle && reopened.look.quality==1 && reopened.look.speed==2
+        let src=Vec.filled(16u64*16u64*4u64,120u8)
+        let out=Vec.filled(16u64*16u64*4u64,0u8)
+        zoom_bilinear(Video { w: 16,h: 16,frames: 1 },2.0,2.0,1.5,src,mut out)
+        assert out[0]==120 && out[3]==255
+    }
+}
+
+test "import probe parser detects dimensions, duration, and audio" {
+    assert is_importable_video("C:\\clips\\demo.mp4")
+    assert is_importable_video("demo.MP4")
+    assert is_importable_video("clip.mkv")
+    assert is_importable_video("clip.mov")
+    assert is_importable_video("clip.webm")
+    assert !is_importable_video("demo.bf")
+    assert !is_importable_video("notes.txt")
+    assert video_stem("C:/clips/my.video.mp4") == "C:/clips/my.video"
+
+    let sample = "Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'demo.mp4':\n  Duration: 00:00:09.40, start: 0.000000, bitrate: 2450 kb/s\n  Stream #0:0[0x1](und): Video: h264 (High) (avc1 / 0x31637661), yuv420p(tv, bt709, progressive), 1920x1080 [SAR 1:1 DAR 16:9], 2310 kb/s, 60 fps\n  Stream #0:1[0x2](und): Audio: aac (LC) (mp4a / 0x6134706D), 48000 Hz, stereo, fltp, 128 kb/s\n"
+    let p = parse_probe_output(sample)?
+    assert p.w == 1920 && p.h == 1080 && p.duration_ms == 9400 && p.has_audio
+
+    let video_only = "  Duration: 00:01:02.5, bitrate: 1200 kb/s\n  Stream #0:0: Video: vp9, yuv420p, 1280x720, 30 fps\n"
+    let p2 = parse_probe_output(video_only)?
+    assert p2.w == 1280 && p2.h == 720 && p2.duration_ms == 62500 && !p2.has_audio
+}
+
+test "project_stamp detects external file updates" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        assert project_stamp("missing.bf") == 0
+        std.sys.write_text("live.bf", "v1")?
+        let s1 = project_stamp("live.bf")
+        assert s1 != 0
+        std.sys.write_text("live.bf", "version-2-longer")?
+        let s2 = project_stamp("live.bf")
+        assert s2 != 0 && s2 != s1
+        std.sys.write_text("live.bf-wal", "wal-payload")?
+        let s3 = project_stamp("live.bf")
+        assert s3 != 0 && s3 != s2
+    }
+}
+
+test "drag segments, reject cut collisions and preview export resolution" {
+    let b=Studio { home: false,video: Video { w: 1280,h: 720,frames: 600 },end: 600,at: 120 }
+    let cmds=ui.Cmds.new<Msg>()
+    respond(mut b,.AddSpeed,mut cmds)
+    let hit=segment_hit(b,0.3,72.0,1000.0) ?? fail Invalid { reason: "Missing speed segment" }
+    respond(mut b,move hit,mut cmds)
+    respond(mut b,.Drop { at: 0.4,done: true },mut cmds)
+    assert b.edge==0 && b.effects is .Some(p) && p.speed_ramps[0].start_ms==3000 && p.speed_ramps[0].end_ms==5000
+    b.at=360
+    respond(mut b,.Cut,mut cmds)
+    b.at=120
+    respond(mut b,.AddCallout("Intro"),mut cmds)
+    respond(mut b,.Segment { index: 0,edge: 9,offset: 0 },mut cmds)
+    respond(mut b,.Drop { at: 0.7,done: false },mut cmds)
+    assert b.effects is .Some(q) && q.callouts[0].end_ms==4000
+    respond(mut b,.Drop { at: 0.5,done: true },mut cmds)
+    assert b.effects is .Some(t) && t.callouts[0].end_ms==5000
+    respond(mut b,.SetQuality(4),mut cmds)
+    let (w,h)=canvas_size(b,false)
+    assert w==3840 && h==2160
+    respond(mut b,.SetQuality(3),mut cmds)
+    respond(mut b,.SetRatio(2),mut cmds)
+    let (pw,ph)=canvas_size(b,false)
+    assert pw==1440 && ph==2560
+    let (vw,vh)=canvas_size(b,true)
+    assert vw==432 && vh==768
+}
+
+test "edit history, snapping and segment rates survive undo and redo" {
+    let b=Studio { home: false,video: Video { w: 1280,h: 720,frames: 600 },end: 600,at: 120 }
+    let cmds=ui.Cmds.new<Msg>()
+    respond(mut b,.AddSpeed,mut cmds)
+    assert snap_tick(b,122,1000.0)==120 && snap_tick(b,130,1000.0)==130
+    respond(mut b,.Snap,mut cmds)
+    assert snap_tick(b,122,1000.0)==122
+    respond(mut b,.Rate(0),mut cmds)
+    assert b.effects is .Some(p) && p.speed_ramps[0].from_speed==3.0
+    respond(mut b,.History(false),mut cmds)
+    assert b.effects is .Some(q) && q.speed_ramps[0].to_speed==2.0
+    respond(mut b,.History(true),mut cmds)
+    assert b.effects is .Some(s) && s.speed_ramps[0].to_speed==3.0
+    respond(mut b,.Cut,mut cmds)
+    assert b.effects is .Some(e) && e.cut_ranges.is_empty()
+    respond(mut b,.RemoveEdit { kind: 1,index: 0 },mut cmds)
+    respond(mut b,.Draft("Tap here"),mut cmds)
+    respond(mut b,.AddCallout(b.draft.clone()),mut cmds)
+    assert b.effects is .Some(c) && c.callouts[0].text=="Tap here" && c.speed_ramps.is_empty()
+    respond(mut b,.History(false),mut cmds)
+    respond(mut b,.SetTheme(4),mut cmds)
+    assert b.redo.is_empty() && b.look.theme==4
+}
+
+test "Cut adds sorted cut_ranges and Reset clears them" {
+    let b = Studio {}
+    b.video = Video { w: 1920, h: 1080, frames: 600 }
+    b.first = 0
+    b.end = 600
+    b.at = 120
+    let cmds = ui.Cmds.new<Msg>()
+    respond(mut b, .Cut, mut cmds)
+    assert b.effects is .Some(p) && p.cut_ranges.len() == 1 && p.cut_ranges[0].start_ms == 2000 && p.cut_ranges[0].end_ms == 3500
+    respond(mut b, .Reset, mut cmds)
+    assert b.effects is .Some(p2) && p2.cut_ranges.is_empty()
+}
+
+test "OpenScreen crop, zoom presets/duration, and speed ramp work" {
+    let b = Studio {}
+    b.video = Video { w: 1920, h: 1080, frames: 600 }
+    b.first = 0
+    b.end = 600
+    b.at = 120
+    let cmds = ui.Cmds.new<Msg>()
+    respond(mut b, .CropPreset, mut cmds)
+    assert b.look.crop_top == 11 && b.look.crop_bottom == 5
+    let (cx, cy, cw, ch) = crop_rect(b.video, b.look)
+    assert cx == 0 && cy == 118 && cw == 1920 && ch == 908
+    respond(mut b, .Add, mut cmds)
+    respond(mut b, .SetZoomPreset(2), mut cmds)
+    assert b.timeline.keys[0].zoom == 2.0
+    respond(mut b, .ZoomDuration(true), mut cmds)
+    assert b.timeline.keys[0].last == 2500
+    respond(mut b, .AddSpeed, mut cmds)
+    assert b.effects is .Some(p) && p.speed_ramps.len() == 1 && p.speed_ramps[0].from_speed == 2.0
+    respond(mut b, .Cycle(19), mut cmds)
+    assert b.look.motion_blur
+    respond(mut b, .SetRatio(3), mut cmds)
+    assert b.look.ratio == 3
+    respond(mut b, .AddCallout("Key step"), mut cmds)
+    assert b.effects is .Some(p2) && p2.callouts.len() == 1 && p2.callouts[0].text == "Key step"
+    respond(mut b, .DeleteCallout(0), mut cmds)
+    assert b.effects is .Some(p3) && p3.callouts.is_empty()
+    respond(mut b, .ClearSpeeds, mut cmds)
+    assert b.effects is .Some(p4) && p4.speed_ramps.is_empty()
+}

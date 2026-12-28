@@ -1,0 +1,258 @@
+namespace lucravex
+
+@derive(std.Json)
+struct McpSource { index: u64, name: str, hwnd: u64, display: u64 }
+
+@derive(std.Json)
+struct McpProjectInfo {
+    path: str, w: u64, h: u64, frames: u64, duration_ms: u64,
+    first_frame: u64, end_frame: u64, has_audio: bool,
+    look: Look, clicks: Vec<Click>, idle: Vec<Span>, zoom_count: u64,
+}
+
+fn json_field(obj: std.json.Value, name: str) -> Option<std.json.Value> {
+    match obj {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == name { return .Some(values[i].clone()) }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+fn json_str(obj: std.json.Value, name: str) -> Option<str> {
+    let v = json_field(obj, name) ?? return .None
+    try { .Some(std.json.decode<str>(std.json.encode(v))?) } catch { std.json.Bad { .. } => .None }
+}
+
+fn json_u64(obj: std.json.Value, name: str) -> Option<u64> {
+    let v = json_field(obj, name) ?? return .None
+    try { .Some(std.json.decode<u64>(std.json.encode(v))?) } catch { std.json.Bad { .. } => .None }
+}
+
+fn json_bool(obj: std.json.Value, name: str) -> Option<bool> {
+    let v = json_field(obj, name) ?? return .None
+    try { .Some(std.json.decode<bool>(std.json.encode(v))?) } catch { std.json.Bad { .. } => .None }
+}
+
+fn json_escape(s: str) -> str {
+    std.json.encode(s)
+}
+
+fn mcp_id_raw(req: std.json.Value) -> str {
+    let v = json_field(req, "id") ?? return "null"
+    let raw = std.json.encode(v)
+    let n: Option<i64> = try { .Some(std.json.decode<i64>(raw)?) } catch { std.json.Bad { .. } => .None }
+    if n is .Some(num) { return "$num" }
+    let s: Option<str> = try { .Some(std.json.decode<str>(raw)?) } catch { std.json.Bad { .. } => .None }
+    if s is .Some(txt) { return std.json.encode(txt) }
+    "null"
+}
+
+fn mcp_ok(id_raw: str, result_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":$result_json}"
+}
+
+fn mcp_err(id_raw: str, code: i64, msg: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"error\":{\"code\":$code,\"message\":${json_escape(msg)}}}"
+}
+
+fn mcp_tool_result(id_raw: str, text: str, is_error: bool) -> str {
+    let flag = if is_error { "true" } else { "false" }
+    mcp_ok(id_raw, "{\"content\":[{\"type\":\"text\",\"text\":${json_escape(text)}}],\"isError\":$flag}")
+}
+
+fn mcp_tools_json() -> str {
+    let t1 = "{\"name\":\"lucravex_list_sources\",\"description\":\"List displays and visible Windows capture targets with indices and decimal HWNDs.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}"
+    let t2 = "{\"name\":\"lucravex_inspect_project\",\"description\":\"Inspect a .bf project: dimensions, duration, trim, look settings, clicks, idle intervals, and zoom count.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"project_path\":{\"type\":\"string\",\"description\":\"Path to the .bf project file\"}},\"required\":[\"project_path\"]}}"
+    let t3 = "{\"name\":\"lucravex_apply_edit\",\"description\":\"Apply timeline edits (proposal JSON: trim, cut_ranges, zoom_keyframes, speed_ramps, callouts) and/or look settings to a .bf project.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"project_path\":{\"type\":\"string\"},\"proposal\":{\"type\":\"object\"},\"look\":{\"type\":\"object\"}},\"required\":[\"project_path\"]}}"
+    let t4 = "{\"name\":\"lucravex_record\",\"description\":\"Record a display or window to an .mp4 or .gif file plus .bf project.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"out\":{\"type\":\"string\",\"description\":\"New output .mp4 or .gif path\"},\"duration_s\":{\"type\":\"integer\",\"description\":\"Duration in seconds (1..86400)\"},\"monitor\":{\"type\":\"integer\",\"description\":\"1-based monitor index\"},\"window\":{\"type\":\"integer\",\"description\":\"Decimal HWND\"},\"auto_zoom\":{\"type\":\"boolean\"},\"native_cursor\":{\"type\":\"boolean\"}},\"required\":[\"out\",\"duration_s\"]}}"
+    let t5 = "{\"name\":\"lucravex_export\",\"description\":\"Export an existing .bf project to a new .mp4 or .gif file.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"project_path\":{\"type\":\"string\"},\"out\":{\"type\":\"string\",\"description\":\"New output .mp4 or .gif path\"}},\"required\":[\"project_path\",\"out\"]}}"
+    "{\"tools\":[$t1,$t2,$t3,$t4,$t5]}"
+}
+
+fn mcp_load_readonly(mut b: Studio, path: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock }
+    fails { Invalid, std.sys.IoError, sql.Error } {
+    require(path.ends_with(".bf") && std.sys.Fs.exists(path)?, "Project not found: $path")?
+    let tmp = std.r#test.TempDir.with_prefix("lucravex-mcp")?
+    defer tmp.close_quiet()
+    let snapshot = tmp.join("snapshot.bf")?
+    let _ = std.sys.Fs.copy_file(path, snapshot)?
+    let wal = "$path-wal"
+    if std.sys.Fs.exists(wal)? { let _ = std.sys.Fs.copy_file(wal, "$snapshot-wal")? }
+    provide { sql.sqlite.Open(snapshot, .{}) } { load_project(mut b, path)? }
+}
+
+fn tool_list_sources() -> str needs { StudioHost } {
+    let b = Studio {}
+    list_sources(mut b)
+    let out: Vec<McpSource> = []
+    for i in 0..b.targets.len() {
+        let t = b.targets[i].clone()
+        out.push(McpSource { index: i, name: t.name, hwnd: t.window, display: t.display })
+    }
+    std.json.encode(out)
+}
+
+fn tool_inspect_project(args: std.json.Value)
+    -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock }
+    fails { Invalid, std.sys.IoError, sql.Error } {
+    let path = json_str(args, "project_path") ?? fail Invalid { reason: "Missing project_path" }
+    let b = Studio {}
+    mcp_load_readonly(mut b, path)?
+    let clicks: Vec<Click> = []
+    for e in b.timeline.events {
+        if e.flags % 4 != 0 && e.x >= 0 && e.y >= 0 {
+            clicks.push(Click { at_ms: e.ms, x: e.x.to_f64() / b.video.w.to_f64(), y: e.y.to_f64() / b.video.h.to_f64() })
+        }
+    }
+    let idle: Vec<Span> = []
+    for g in b.timeline.idle { idle.push(Span { start_ms: g.start, end_ms: g.end }) }
+    let info = McpProjectInfo {
+        path, w: b.video.w, h: b.video.h, frames: b.video.frames,
+        duration_ms: b.video.frames * 1000 / 60,
+        first_frame: b.first, end_frame: b.end, has_audio: b.has_audio,
+        look: b.look, clicks, idle, zoom_count: b.timeline.keys.len(),
+    }
+    std.json.encode(info)
+}
+
+fn tool_apply_edit(args: std.json.Value)
+    -> str needs { std.sys.Fs, std.sys.Clock }
+    fails { Invalid, std.sys.IoError, sql.Error } {
+    let path = json_str(args, "project_path") ?? fail Invalid { reason: "Missing project_path" }
+    require(path.ends_with(".bf") && std.sys.Fs.exists(path)?, "Project not found: $path")?
+    let b = Studio { headless: true }
+    provide { sql.sqlite.Open(path, .{}) } {
+        load_project(mut b, path)?
+        if json_field(args, "proposal") is .Some(pv) {
+            let raw = std.json.encode(pv)
+            let p = proposal(raw, b.first * 1000 / 60, b.end * 1000 / 60, 2)?
+            stage_revision(mut b, move p)
+            b.pending = false
+        }
+        if json_field(args, "look") is .Some(lv) {
+            let raw = std.json.encode(lv)
+            let lk = std.json.decode<Look>(raw) ?? fail Invalid { reason: "Invalid look object" }
+            require(lk.theme < 8 && lk.ratio < 4 && lk.padding <= 14 && lk.radius <= 32 && lk.scale >= 1 && lk.scale <= 3 && lk.inset <= 16 && lk.style < 3 && lk.quality < 3 && lk.speed < 5 && lk.crop_top <= 25 && lk.crop_bottom <= 25 && lk.crop_left <= 25 && lk.crop_right <= 25, "Look field out of range")?
+            b.look = lk
+        }
+        store_edits(b)?
+    }
+    "Updated $path (${b.timeline.keys.len()} zooms, trim ${b.first}..${b.end})"
+}
+
+fn tool_record(args: std.json.Value) -> str
+    needs { ui.WindowHost, StudioHost, Windows, Source, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    fails { Invalid, std.sys.IoError, sql.Error } {
+    let out = json_str(args, "out") ?? fail Invalid { reason: "Missing out path" }
+    let secs = json_u64(args, "duration_s") ?? fail Invalid { reason: "Missing duration_s" }
+    let p = Plan {
+        seconds: secs,
+        out: out.clone(),
+        display: json_u64(args, "monitor") ?? 0,
+        window: json_u64(args, "window") ?? 0,
+        zoom: json_bool(args, "auto_zoom") ?? false,
+        native: json_bool(args, "native_cursor") ?? false,
+    }
+    require(p.seconds > 0 && p.seconds <= 86400, "duration_s must be 1..86400")?
+    require(p.out.len() > 4 && (p.out.ends_with(".mp4") || p.out.ends_with(".gif")), "out must end with .mp4 or .gif")?
+    require(!(p.window > 0 && p.display > 0), "Specify either monitor or window, not both")?
+    run(p)?
+    "Recorded and exported $out"
+}
+
+fn tool_export(args: std.json.Value) -> str
+    needs { ui.WindowHost, StudioHost, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock }
+    fails { Invalid, std.sys.IoError, sql.Error } {
+    let path = json_str(args, "project_path") ?? fail Invalid { reason: "Missing project_path" }
+    let out = json_str(args, "out") ?? fail Invalid { reason: "Missing out path" }
+    let b = Studio { headless: true }
+    b.gif = out.ends_with(".gif")
+    require((b.gif || out.ends_with(".mp4")) && !std.sys.Fs.exists(out)?, "out must be a new .mp4 or .gif path")?
+    let exe = ffmpeg()?
+    mcp_load_readonly(mut b, path)?
+    let r = ui.app.Runner.open_headless<u64, Msg>()
+    defer r.close()
+    movie(exe, out, mut b, mut r)?
+    "Exported $out"
+}
+
+fn mcp_call_tool(id_raw: str, name: str, args: std.json.Value) -> str
+    needs { ui.WindowHost, StudioHost, Windows, Source, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    try {
+        let text = if name == "lucravex_list_sources" {
+            tool_list_sources()
+        } else if name == "lucravex_inspect_project" {
+            tool_inspect_project(args)?
+        } else if name == "lucravex_apply_edit" {
+            tool_apply_edit(args)?
+        } else if name == "lucravex_record" {
+            tool_record(args)?
+        } else if name == "lucravex_export" {
+            tool_export(args)?
+        } else {
+            return mcp_err(id_raw, -32601, "Unknown tool: $name")
+        }
+        mcp_tool_result(id_raw, text, false)
+    } catch {
+        Invalid { reason } => mcp_tool_result(id_raw, reason, true),
+        std.sys.IoError { kind, .. } => mcp_tool_result(id_raw, "I/O error: $kind", true),
+        e => mcp_tool_result(id_raw, "Error: $e", true),
+    }
+}
+
+fn mcp_handle(line: str) -> str
+    needs { ui.WindowHost, StudioHost, Windows, Source, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let req = std.json.Value.parse(line) ?? return mcp_err("null", -32700, "Parse error")
+    let id_raw = mcp_id_raw(req)
+    let method = json_str(req, "method") ?? return mcp_err(id_raw, -32600, "Invalid Request")
+    if method.starts_with("notifications/") { return "" }
+    if method == "initialize" {
+        return mcp_ok(id_raw, "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"lucravex\",\"version\":\"0.1.0\"}}")
+    }
+    if method == "ping" { return mcp_ok(id_raw, "{}") }
+    if method == "tools/list" { return mcp_ok(id_raw, mcp_tools_json()) }
+    if method == "tools/call" {
+        let params = json_field(req, "params") ?? return mcp_err(id_raw, -32602, "Missing params")
+        let name = json_str(params, "name") ?? return mcp_err(id_raw, -32602, "Missing tool name")
+        let args = json_field(params, "arguments") ?? req
+        return mcp_call_tool(id_raw, name, args)
+    }
+    mcp_err(id_raw, -32601, "Method not found: $method")
+}
+
+fn mcp_serve()
+    needs { ui.WindowHost, StudioHost, Windows, Source, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    {
+    StudioHost.mcp_online()
+    let buf = Vec.filled(1048576, 0u8)
+    loop {
+        let n = StudioHost.stdin_line(mut buf)
+        if n < 0 { break }
+        if n == 0 { continue }
+        let line = std.text.from_utf8_slice(buf.view_of()[0..n.to_u64()]) ?? continue
+        if line.trim().is_empty() { continue }
+        let resp = mcp_handle(line)
+        if !resp.is_empty() {
+            let bytes = std.bytes.of_str(resp)
+            let _ = StudioHost.stdout_line(bytes.view_of())
+        }
+    }
+}
+
+test "MCP handler answers initialize, ping, notifications and tools/list" {
+    provide { std.sys.Host, Windows, Desktop, ui.WindowHost, StudioHost } {
+        let init = mcp_handle("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")
+        assert init.contains("\"protocolVersion\":\"2024-11-05\"") && init.contains("\"name\":\"lucravex\"")
+        let notif = mcp_handle("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+        assert notif.is_empty()
+        let ping = mcp_handle("{\"jsonrpc\":\"2.0\",\"id\":\"p1\",\"method\":\"ping\"}")
+        assert ping == "{\"jsonrpc\":\"2.0\",\"id\":\"p1\",\"result\":{}}"
+        let tools = mcp_handle("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")
+        assert tools.contains("lucravex_list_sources") && tools.contains("lucravex_apply_edit")
+    }
+}

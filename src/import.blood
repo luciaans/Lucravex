@@ -1,0 +1,214 @@
+namespace lucravex
+
+@derive(Copy)
+struct VideoProbe { w: u64, h: u64, duration_ms: u64, has_audio: bool }
+
+fn ascii_lower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if ascii_lower(std.text.byte(a, i)) != ascii_lower(std.text.byte(b, i)) { return false }
+    }
+    true
+}
+
+fn find_str(s: str, needle: str) -> Option<u64> {
+    try { .Some(std.text.find(s, needle)?) } catch { NotFound => .None }
+}
+
+fn find_str_from(s: str, needle: str, from: u64) -> Option<u64> {
+    try { .Some(std.text.find_from(s, needle, from)?) } catch { NotFound => .None }
+}
+
+fn rfind_str(s: str, needle: str) -> Option<u64> {
+    try { .Some(std.text.rfind(s, needle)?) } catch { NotFound => .None }
+}
+
+fn is_importable_video(path: str) -> bool {
+    let dot = rfind_str(path, ".") ?? return false
+    let ext = path[dot..path.len()]
+    ascii_eq_ignore_case(ext, ".mp4") || ascii_eq_ignore_case(ext, ".mkv") || ascii_eq_ignore_case(ext, ".mov") || ascii_eq_ignore_case(ext, ".webm")
+}
+
+fn video_stem(path: str) -> str {
+    let dot = rfind_str(path, ".") ?? return path.clone()
+    path[0..dot]
+}
+
+fn parse_digits_u64(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let val = 0u64
+    for i in 0..s.len() {
+        let b = std.text.byte(s, i)
+        if b < 48 || b > 57 { return .None }
+        val = val * 10 + (b - 48).to_u64()
+    }
+    .Some(val)
+}
+
+fn parse_duration_ms(line: str) -> Option<u64> {
+    let start = (find_str(line, "Duration: ") ?? return .None) + 10
+    let end = find_str_from(line, ",", start) ?? line.len()
+    let raw = line[start..end].trim()
+    if raw == "N/A" || raw.is_empty() { return .None }
+    let c1 = find_str(raw, ":") ?? return .None
+    let c2 = find_str_from(raw, ":", c1 + 1) ?? return .None
+    let hh = parse_digits_u64(raw[0..c1]) ?? return .None
+    let mm = parse_digits_u64(raw[c1 + 1..c2]) ?? return .None
+    if mm >= 60 { return .None }
+    let sec_part = raw[c2 + 1..raw.len()]
+    let (ss, frac_ms) = if find_str(sec_part, ".") is .Some(dot) {
+        let sec = parse_digits_u64(sec_part[0..dot]) ?? return .None
+        let frac = sec_part[dot + 1..sec_part.len()]
+        let f_ms = if frac.is_empty() { 0u64 }
+        else if frac.len() == 1 { (parse_digits_u64(frac) ?? return .None) * 100 }
+        else if frac.len() == 2 { (parse_digits_u64(frac) ?? return .None) * 10 }
+        else { parse_digits_u64(frac[0..3]) ?? return .None }
+        (sec, f_ms)
+    } else {
+        (parse_digits_u64(sec_part) ?? return .None, 0u64)
+    }
+    if ss >= 60 { return .None }
+    .Some(((hh * 3600 + mm * 60 + ss) * 1000) + frac_ms)
+}
+
+fn parse_dim_token(token: str) -> Option<(u64, u64)> {
+    let x = find_str(token, "x") ?? return .None
+    let w = parse_digits_u64(token[0..x]) ?? return .None
+    let h = parse_digits_u64(token[x + 1..token.len()]) ?? return .None
+    if w >= 16 && w <= 8192 && h >= 16 && h <= 8192 { .Some((w, h)) } else { .None }
+}
+
+fn parse_dimensions(line: str) -> Option<(u64, u64)> {
+    let v_idx = (find_str(line, "Video:") ?? return .None) + 6
+    let pos = v_idx
+    while pos < line.len() {
+        let next_comma = find_str_from(line, ",", pos) ?? line.len()
+        let field = line[pos..next_comma].trim()
+        let end = 0u64
+        while end < field.len() {
+            let b = std.text.byte(field, end)
+            if b == 32 || b == 9 || b == 91 || b == 40 { break }
+            end += 1
+        }
+        if end > 0 {
+            if parse_dim_token(field[0..end]) is .Some(dims) { return .Some(dims) }
+        }
+        pos = next_comma + 1
+    }
+    .None
+}
+
+fn parse_probe_output(stderr: str) -> VideoProbe fails { Invalid } {
+    let duration_ms = 0u64
+    let w = 0u64
+    let h = 0u64
+    let has_audio = false
+    let pos = 0u64
+    while pos <= stderr.len() {
+        let nl = find_str_from(stderr, "\n", pos) ?? stderr.len()
+        let raw_line = stderr[pos..nl]
+        let line = if raw_line.len() > 0 && std.text.byte(raw_line, raw_line.len() - 1) == 13 {
+            raw_line[0..raw_line.len() - 1]
+        } else {
+            raw_line
+        }
+        if duration_ms == 0 && std.text.contains(line, "Duration: ") {
+            if parse_duration_ms(line) is .Some(ms) { duration_ms = ms }
+        }
+        if w == 0 && std.text.contains(line, "Stream #") && std.text.contains(line, "Video:") {
+            if parse_dimensions(line) is .Some((pw, ph)) { w = pw; h = ph }
+        }
+        if std.text.contains(line, "Stream #") && std.text.contains(line, "Audio:") {
+            has_audio = true
+        }
+        if nl == stderr.len() { break }
+        pos = nl + 1
+    }
+    require(w > 0 && h > 0, "Could not detect video dimensions (max 8192x8192)")?
+    require(duration_ms > 0, "Could not detect video duration")?
+    VideoProbe { w, h, duration_ms, has_audio }
+}
+
+fn probe_video(exe: str, video_path: str) -> VideoProbe needs { std.sys.Process } fails { Invalid, std.sys.IoError } {
+    let cmd = std.sys.argv_command([exe.clone(), "-hide_banner", "-nostdin", "-i", "file:$video_path"])
+    cmd.stdout = .Null
+    cmd.stderr = .Capture
+    let out = std.sys.Process.run_status(cmd)?
+    parse_probe_output(out.stderr)?
+}
+
+fn stem_free(stem: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    !std.sys.Fs.exists("$stem.bf")? && !std.sys.Fs.exists("$stem.source.mkv")? && !std.sys.Fs.exists("$stem.import.partial.mkv")?
+}
+
+fn pick_import_stem(video_path: str) -> str needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let base = video_stem(video_path)
+    if stem_free(base)? { return base.clone() }
+    for i in 1..1000u64 {
+        let candidate = "$base-import-$i"
+        if stem_free(candidate)? { return candidate }
+    }
+    fail Invalid { reason: "Too many imported copies next to video" }
+}
+
+priv fn remux_to_mkv(exe: str, video_path: str, temp_mkv: str, has_audio: bool, reencode: bool)
+    needs { std.sys.Process } fails { Invalid, std.sys.IoError } {
+    let args: Vec<str> = ["-i", "file:$video_path", "-map", "0:v:0"]
+    if has_audio {
+        args.push("-map")
+        args.push("0:a:0")
+    } else {
+        args.push("-an")
+    }
+    if !reencode {
+        args.push("-c:v")
+        args.push("copy")
+    } else {
+        for a in ["-c:v", "libx264", "-preset", "veryfast", "-crf", "16", "-pix_fmt", "yuv420p"] {
+            args.push(a.clone())
+        }
+    }
+    if has_audio {
+        args.push("-c:a")
+        args.push("flac")
+    }
+    args.push("file:$temp_mkv")
+    let child = pipe(exe, args, false)?
+    finish(move child)?
+}
+
+fn import_video(exe: str, video_path: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { Invalid, std.sys.IoError, sql.Error } {
+    require(is_importable_video(video_path), "Unsupported video format. Use .mp4, .mkv, .mov, or .webm.")?
+    require(std.sys.Fs.exists(video_path)?, "Video file not found")?
+    let probe = probe_video(exe, video_path)?
+    let frames = std.num.max(1u64, (probe.duration_ms * 60 + 500) / 1000)
+    require(frames <= 5184000, "Video is longer than 24 hours")?
+    let stem = pick_import_stem(video_path)?
+    let bf_path = "$stem.bf"
+    let source = "$stem.source.mkv"
+    let temp = "$stem.import.partial.mkv"
+    try {
+        remux_to_mkv(exe, video_path, temp, probe.has_audio, false)?
+    } catch {
+        Invalid { .. } => {
+            if std.sys.Fs.exists(temp)? { std.sys.Fs.remove(temp)? }
+            remux_to_mkv(exe, video_path, temp, probe.has_audio, true)?
+        },
+        e => fail e,
+    }
+    require(!std.sys.Fs.exists(source)? && !std.sys.Fs.exists(bf_path)?, "Import destination already exists")?
+    std.sys.Fs.rename(temp, source)?
+    let name = media_name(source)?
+    let v = Video { w: probe.w, h: probe.h, frames }
+    provide { sql.sqlite.Open(bf_path, .{}) } {
+        save(v, Timeline {}, name, 0, true, 60)?
+        if probe.has_audio {
+            sql.exec_script("CREATE TABLE audio(version INTEGER); INSERT INTO audio VALUES(1);")?
+        }
+    }
+    bf_path
+}

@@ -1,0 +1,127 @@
+namespace lucravex
+
+struct Invalid { reason: str }
+
+struct Plan {
+    seconds: u64 = 0, out: str = "", window: u64 = 0, display: u64 = 0,
+    zoom: bool = false, native: bool = false,
+}
+
+fn require(ok: bool, reason: str) fails { Invalid } {
+    if !ok { fail Invalid { reason: reason.clone() } }
+}
+
+fn number(s: str) -> u64 fails { Invalid } {
+    try { std.num.parse_u64(s)? } catch { _ => fail Invalid { reason: "Invalid integer: $s" } }
+}
+
+fn parse(args: Vec<str>) -> Plan fails { Invalid } {
+    require(args.len()>0 && args[0]=="record", "Usage: lucravex record --duration 15s [--auto-zoom] [--monitor N | --window HWND] [--native-cursor] --out demo.mp4")?
+    let p = Plan {}
+    let i = 1u64
+    while i < args.len() {
+        let k = args[i].clone()
+        i += 1
+        if k == "--auto-zoom" { p.zoom = true; continue }
+        if k == "--native-cursor" { p.native = true; continue }
+        require(i < args.len(), "Missing value for $k")?
+        let v = args[i].clone()
+        i += 1
+        match k {
+            "--duration" => {
+                require(v.ends_with("s"), "Expected whole seconds, e.g. 15s")?
+                p.seconds = number(v[0..v.len()-1])?
+            },
+            "--out" => p.out = v.clone(),
+            "--window" | "--monitor" => {
+                let id = number(v)?
+                require(id > 0 && p.window == 0 && p.display == 0, "Select one positive monitor index or decimal HWND")?
+                if k == "--window" { p.window = id } else { p.display = id }
+            },
+            _ => fail Invalid { reason: "Unknown option: $k" },
+        }
+    }
+    require(p.seconds>0 && p.seconds<=86400, "Duration must be 1..86400s")?
+    require(p.out.len()>4 && (p.out.ends_with(".mp4") || p.out.ends_with(".gif")), "Expected .mp4 or .gif output")?
+    p
+}
+
+fn capture(p: Plan, exe: str, media: str, mut t: Timeline, mut state: Recorder,mut gaps: Vec<Gap>) -> (Video,u64)
+    needs { Windows, Source, std.sys.Clock, std.sys.Stdio } fails { Invalid } {
+    let dims = [0i32; 2]
+    let status = Windows.open(p.window,p.display,if p.native { 1 } else { 0 },mut dims)
+    require(status>=0,"Cannot open capture source (HRESULT $status)")?
+    defer Windows.close()
+    let v = Video { w: dims[0].to_u64(), h: dims[1].to_u64(), frames: p.seconds*60 }
+    advance(mut state,.Start,v.frames)?
+    start_capture(exe,media,v,60)?
+    defer { let _=Windows.rec_close(1) }
+    let duplicates = record_frames(v,p,mut t,mut state,mut gaps)?
+    finish_capture()?
+    (v,duplicates)
+}
+
+fn run(p: Plan) needs { ui.WindowHost, StudioHost, Windows, Source, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    fails { Invalid, std.sys.IoError, sql.Error } {
+    let stem = p.out[0..p.out.len()-4]
+    let db = "$stem.bf"
+    let source = "$stem.source.mkv"
+    let pending = "$stem.partial.mkv"
+    let expanded = "$stem.expanded.partial.mkv"
+    let ext = p.out[p.out.len()-4..p.out.len()]
+    let temp = "$stem.partial$ext"
+    for path in [db.clone(),source.clone(),pending.clone(),expanded.clone(),p.out.clone(),temp.clone()] {
+        require(!std.sys.Fs.exists(path)?,"Refusing to overwrite $path")?
+    }
+    let exe = ffmpeg()?
+    let t = Timeline {}
+    let state = Recorder {}
+    let gaps: Vec<Gap> = []
+    let (v,duplicates) = try { capture(p,exe,pending,mut t,mut state,mut gaps)? } catch {
+        e => {
+            if state.phase == .Recording || state.phase == .Stopping { advance(mut state,.Abort,p.seconds*60)? }
+            fail e
+        },
+    }
+    let name = media_name(source)?
+    try {
+        if !gaps.is_empty() {
+            let b=Studio { headless: true }
+            let r=ui.app.Runner.open_headless<u64,Msg>()
+            defer r.close()
+            restore_ticks(exe,v,pending,expanded,gaps,mut b,mut r)?
+        }
+        require(!std.sys.Fs.exists(source)?,"Source already exists")?
+        std.sys.Fs.rename(if gaps.is_empty() { pending } else { expanded },source)?
+        provide { sql.sqlite.Open(db, .{}) } { save(v,t,name,duplicates,p.native)? }
+    } catch {
+        e => { advance(mut state,.Abort,v.frames)?; fail e },
+    }
+    advance(mut state,.Commit,v.frames)?
+    if !gaps.is_empty() { std.sys.Fs.remove(pending)? }
+    std.sys.Stdio.eprintln("Saved $db (${v.w}x${v.h}, ${v.frames} frames, $duplicates repeated). Exporting...")
+    export_video(exe,v,t,p.native,source,temp)?
+    require(!std.sys.Fs.exists(p.out)?,"Destination already exists")?
+    std.sys.Fs.rename(temp,p.out)?
+    std.sys.Stdio.eprintln("Exported ${p.out}")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Windows, Desktop, ui.WindowHost, StudioHost, LocalCLI } {
+        defer StudioHost.gpu_close()
+        try {
+            let args=std.os.args()
+            if args.is_empty() { return studio("") }
+            if args.len()==1 && (args[0].ends_with(".bf") || is_importable_video(args[0])) { return studio(args[0]) }
+            if args[0]=="mcp" { mcp_serve() }
+            else if args[0]=="edit" { edit_cli(args)? }
+            else { run(parse(args)?)? }
+            0
+        } catch {
+            Invalid { reason } => { std.sys.Stdio.eprintln(reason); 1 },
+            std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("Recording or export I/O error: $kind"); 1 },
+            e => { std.sys.Stdio.eprintln("Database error: $e"); 1 },
+        }
+    }
+}
+

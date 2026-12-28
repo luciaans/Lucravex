@@ -1,0 +1,132 @@
+namespace lucravex
+
+// Keep only editable state. Video buffers, samples and GPU handles stay in Studio.
+struct EditState {
+    first: u64, end: u64, at: u64, selected: u64, look: Look,
+    keys: Vec<Focus>, effects: Option<Proposal>, wallpaper: str,
+}
+
+fn snapshot_edit(b: Studio) -> EditState {
+    EditState { first: b.first,end: b.end,at: b.at,selected: b.selected,look: b.look,
+        keys: b.timeline.keys.clone(),effects: b.effects.clone(),wallpaper: b.wallpaper.clone() }
+}
+
+fn checkpoint(mut b: Studio) {
+    if b.undo.len()>=32 { let _=b.undo.remove(0) ?? return }
+    b.undo.push(snapshot_edit(b))
+    b.redo.clear()
+}
+
+fn history(mut b: Studio,forward: bool) {
+    let edit=if forward {
+        let v=b.redo.pop() ?? return
+        b.undo.push(snapshot_edit(b))
+        move v
+    } else {
+        let v=b.undo.pop() ?? return
+        b.redo.push(snapshot_edit(b))
+        move v
+    }
+    b.first=edit.first; b.end=edit.end; b.at=edit.at; b.selected=edit.selected
+    b.timeline.keys=edit.keys.clone(); b.effects=edit.effects.clone()
+    b.wallpaper=edit.wallpaper.clone(); b.look=edit.look
+    b.playing=false; b.seek=true; b.edge=0; b.dirty=true
+    b.note=if forward { "Edit restored" } else { "Edit undone" }
+}
+
+fn edit_action(action: Msg) -> bool {
+    match action {
+        .SetTheme(_) | .SetRatio(_) | .SetStyle(_) | .SetQuality(_) | .ResetSlider(_) |
+        .Adjust { .. } | .RandomTheme | .ApplyLook(_) | .ClearWallpaper | .CropPreset |
+        .DeleteCallout(_) | .ClearCuts | .ClearSpeeds | .Trim(_) |
+        .Reset | .Add | .Delete | .Shift(_) | .Strength(_) | .SetZoomPreset(_) |
+        .ZoomDuration(_) | .Segment { .. } | .Grab(_) | .Pan { .. } | .Rate(_) | .RemoveEdit { .. } => true,
+        .Cycle(i) => i<8 || i==12 || i==13 || i==14 || i==19,
+        .Handle(i) => i==1 || i==2,
+        _ => false,
+    }
+}
+
+// Edges 4..6 edit a speed segment, 7..9 a label. The middle grip moves both ends.
+fn segment_hit(b: Studio,ratio: f32,y: f32,width: f32) -> Option<Msg> {
+    if width<=0.0 || b.video.frames==0 { return .None }
+    let speed=std.f32.abs(y-72.0)<10.0
+    if !speed && std.f32.abs(y-94.0)>=10.0 { return .None }
+    if b.effects is .Some(p) {
+        let ms=(ratio*b.video.frames.to_f32()*1000.0/60.0).to_u64()
+        let count=if speed { p.speed_ramps.len() } else { p.callouts.len() }
+        for i in 0..count {
+            let a=if speed { p.speed_ramps[i].start_ms } else { p.callouts[i].start_ms }
+            let z=if speed { p.speed_ramps[i].end_ms } else { p.callouts[i].end_ms }
+            if ms<a || ms>=z { continue }
+            let margin=std.num.min((z-a)/3,(7.0*b.video.frames.to_f32()*1000.0/(60.0*width)).to_u64())
+            let grip=if ms-a<margin { 0u64 } else if z-ms<=margin { 2u64 } else { 1u64 }
+            return .Some(.Segment { index: i,edge: grip+if speed { 4 } else { 7 },offset: ms-a })
+        }
+    }
+    .None
+}
+
+fn retime_segment(mut b: Studio,frame: u64) {
+    let .Some(p)=b.effects else { return }
+    let i=b.segment
+    let speed=b.edge<7
+    if (speed && i>=p.speed_ramps.len()) || (!speed && i>=p.callouts.len()) { return }
+    let a=if speed { p.speed_ramps[i].start_ms } else { p.callouts[i].start_ms }
+    let z=if speed { p.speed_ramps[i].end_ms } else { p.callouts[i].end_ms }
+    let low=b.first*1000/60
+    let high=b.end*1000/60
+    if high<=low+100 { return }
+    let ms=std.num.clamp(frame*1000/60,low,high)
+    let start=a
+    let end=z
+    let grip=(b.edge-4)%3
+    if grip==0 { start=ms }
+    else if grip==2 { end=ms }
+    else {
+        if z-a>high-low { return }
+        start=std.num.clamp(ms-std.num.min(ms,b.drag_start),low,high-(z-a))
+        end=start+(z-a)
+    }
+    if end<start+100 || start<low || end>high { return }
+    let next=p.clone()
+    if speed {
+        next.speed_ramps[i].start_ms=start; next.speed_ramps[i].end_ms=end
+    } else {
+        next.callouts[i].start_ms=start; next.callouts[i].end_ms=end
+    }
+    if (try validate_proposal(next,0,(b.video.frames*1000+59)/60,2)).is_err() { return }
+    b.effects=.Some(move next)
+    b.at=std.num.clamp(boundary(if grip==2 { end-1 } else { start }),b.first,b.end-1)
+}
+
+fn closest_tick(frame: u64,nearest: u64,target: u64) -> u64 {
+    let distance=std.num.max(frame,nearest)-std.num.min(frame,nearest)
+    if std.num.max(frame,target)-std.num.min(frame,target)<distance { target } else { nearest }
+}
+
+// A constant six-point hit radius keeps the snapping predictable on short clips.
+fn snap_tick(b: Studio,frame: u64,width: f32) -> u64 {
+    if !b.snap || width<=0.0 { return frame }
+    let radius=std.num.min(15u64,(6.0*b.video.frames.to_f32()/width+0.5).to_u64())
+    let nearest=frame+radius+1
+    if b.edge!=1 { nearest=closest_tick(frame,nearest,b.first) }
+    if b.edge!=2 { nearest=closest_tick(frame,nearest,b.end) }
+    for i in 0..b.timeline.keys.len() {
+        if b.edge!=3 || i!=b.selected { nearest=closest_tick(frame,nearest,boundary(b.timeline.keys[i].start)) }
+    }
+    if b.effects is .Some(p) {
+        for c in p.cut_ranges { nearest=closest_tick(frame,closest_tick(frame,nearest,boundary(c.start_ms)),boundary(c.end_ms)) }
+        for r in p.speed_ramps { nearest=closest_tick(frame,closest_tick(frame,nearest,boundary(r.start_ms)),boundary(r.end_ms)) }
+        for t in p.callouts { nearest=closest_tick(frame,closest_tick(frame,nearest,boundary(t.start_ms)),boundary(t.end_ms)) }
+    }
+    if nearest>frame+radius { frame } else { nearest }
+}
+
+fn drag_ratio(b: Studio,at: f32,width: f32) -> f32 {
+    let frames=b.video.frames.to_f32()
+    if !b.snap || frames==0.0 { return at }
+    let raw=(at*frames).to_u64()
+    let tick=snap_tick(b,raw,width)
+    if tick==raw { at } else { std.num.min(1.0f32,(tick.to_f32()+0.1)/frames) }
+}

@@ -1,0 +1,90 @@
+namespace lucravex
+
+@derive(Copy, Eq, Hash)
+enum Phase { Idle, Recording, Stopping, Saved, Failed }
+
+@derive(Copy, Eq, Hash)
+enum Action { Start, Frame, Stop, Commit, Abort }
+
+@derive(Copy, Eq, Hash)
+struct Recorder { phase: Phase = .Idle, frames: u64 = 0 }
+
+fn transition(s: Recorder, action: Action, limit: u64) -> Option<Recorder> {
+    let next = s
+    match action {
+        .Start => {
+            if s.phase != .Idle || limit == 0 { return .None }
+            next.phase = .Recording
+        },
+        .Frame => {
+            if s.phase != .Recording || s.frames >= limit { return .None }
+            next.frames += 1
+        },
+        .Stop => {
+            if s.phase != .Recording || s.frames != limit { return .None }
+            next.phase = .Stopping
+        },
+        .Commit => {
+            if s.phase != .Stopping { return .None }
+            next.phase = .Saved
+        },
+        .Abort => {
+            if s.phase != .Recording && s.phase != .Stopping { return .None }
+            next.phase = .Failed
+        },
+    }
+    .Some(next)
+}
+
+fn advance(mut s: Recorder, action: Action, limit: u64) fails { Invalid } {
+    if transition(s, action, limit) is .Some(next) { s = next }
+    else { fail Invalid { reason: "Invalid recorder transition" } }
+}
+
+@derive(Copy)
+struct Sample { ms: u64, x: i32, y: i32, flags: i32 }
+
+@derive(Copy)
+struct Focus { start: u64, last: u64, x: f64, y: f64, zoom: f64=1.65 }
+
+@derive(Copy)
+struct Gap { start: u64, end: u64 }
+
+struct Timeline {
+    events: Vec<Sample> = [],
+    keys: Vec<Focus> = [],
+    idle: Vec<Gap> = [],
+    activity: u64 = 0,
+}
+
+fn observe(mut t: Timeline, e: Sample, zoom: bool) {
+    if !t.events.is_empty() {
+        let prev = t.events[t.events.len()-1]
+        if prev.x == e.x && prev.y == e.y && e.flags == 0 { return }
+    }
+    mark_idle(mut t, e.ms)
+    t.events.push(e)
+    if !zoom || e.flags == 0 || e.x < 0 || e.y < 0 { return }
+    let x = e.x.to_f64()
+    let y = e.y.to_f64()
+    if !t.keys.is_empty() {
+        let i = t.keys.len()-1
+        let key = t.keys[i]
+        let dx = x-key.x
+        let dy = y-key.y
+        if e.ms-key.last <= 700 && dx*dx+dy*dy <= 14400.0 {
+            t.keys[i].last = e.ms
+            t.keys[i].x = (x+key.x)*0.5
+            t.keys[i].y = (y+key.y)*0.5
+            return
+        }
+    }
+    t.keys.push(Focus { start: e.ms, last: e.ms, x, y })
+}
+
+fn mark_idle(mut t: Timeline, ms: u64) {
+    if ms-t.activity > 1500 {
+        t.idle.push(Gap { start: t.activity, end: ms })
+    }
+    t.activity = ms
+}

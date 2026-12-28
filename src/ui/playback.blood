@@ -1,0 +1,302 @@
+namespace lucravex
+
+fn turn(mut b: Studio,mut r: ui.app.Runner<u64,Msg>) -> bool needs { ui.WindowHost } {
+    r.invalidate(1)
+    r.wake_now()
+    r.next(mut b,shell,draw,respond) && r.is_open(1)
+}
+
+fn display_frame(host: u64,mut b: Studio,pixels: [u8],v: Video) needs { ui.WindowHost } fails { Invalid } {
+    let id=ui.WindowHost.image(host,b.frame.raw.to_u64(),pixels,v.w,v.h)
+    require(id>0,"Direct3D texture upload failed")?
+    b.frame=ui.ImageId { raw: id.to_u32() }
+}
+
+fn decoder(exe: str,b: Studio,c: Composition,index: u64) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let us=index*1000000/60
+    let (cx,cy,cw,ch)=crop_rect(b.video,b.look)
+    let vf=if cx>0 || cy>0 || cw<b.video.w || ch<b.video.h {
+        "crop=${cw}:${ch}:${cx}:${cy},fps=60,scale=${c.inner.w}:${c.inner.h}:flags=bilinear"
+    } else {
+        "fps=60,scale=${c.inner.w}:${c.inner.h}:flags=bilinear"
+    }
+    pipe(exe,["-ss","${us}us","-protocol_whitelist","file,pipe","-f","matroska","-i","file:${b.source}","-vf",vf,"-frames:v","${b.end-index}","-f","rawvideo","-pix_fmt","rgba","pipe:1"],true)?
+}
+
+fn playback_index(first: u64,current: u64,end: u64,elapsed: u64) -> u64 {
+    // Limit catch-up work per turn so a long stall cannot starve input.
+    std.num.clamp(first+elapsed*60/1000000000,current,std.num.min(current+5,end-1))
+}
+
+fn caption(b: Studio,mut c: Composition,index: u64) needs { StudioHost } {
+    let ms=index*1000/60
+    if b.effects is .Some(p) {
+        for item in p.callouts {
+            if ms>=item.start_ms && ms<item.end_ms {
+                c.restore=true
+                let fade=std.num.min(150u64,std.num.min(ms-item.start_ms+34,item.end_ms-ms)*2)
+                StudioHost.hud(mut c.pixels,c.canvas.w,c.canvas.h,0,fade,item.text)
+            }
+        }
+    }
+}
+
+// WASAPI reports the number of stereo frames still queued at the device.
+fn played(sent: u64) -> u64 needs { StudioHost } fails { Invalid } {
+    let pending=StudioHost.speaker_pending()
+    require(pending>=0 && pending.to_u64()<=sent,"Audio device lost. Mute to continue.")?
+    sent-pending.to_u64()
+}
+
+fn audible_preview(exe: str,mut b: Studio,mut r: ui.app.Runner<u64,Msg>,mut c: Composition,mut video: std.sys.IoChild)
+    needs { ui.WindowHost,StudioHost,std.sys.Process,std.sys.Clock } fails { Invalid,std.sys.IoError } {
+    defer StudioHost.speaker_close()
+    let audio=audio_reader(exe,b,b.at)?
+    defer audio.abort()
+    let pcm=Pcm {}
+    let host=r.window_handle(1)
+    let next=b.at
+    let sent=0u64
+    let due=0u64
+    let credit=0.0f64
+    let started=false
+    let shown=0u64
+    let skipped=0u64
+    let last_turn=0u64
+    loop {
+        let elapsed=played(sent)?
+        // Keep about 67 ms queued. Limit work per turn even through long cuts.
+        let limit=std.num.min(next+12,b.end)
+        while sent-elapsed<3200 && next<limit {
+            let count=pcm_tick(mut pcm,mut audio,effective_weight(b,next*1000/60))?
+            if count>0 {
+                require(StudioHost.speaker_write(pcm.block.view_of()[0..count*4])!=0,"Cannot queue preview audio")?
+                sent+=count
+            }
+            next+=1
+        }
+        let count=sample_count(mut credit,effective_weight(b,b.at*1000/60))
+        // Limit fast footage to the 60 Hz presentation rate, as in export.
+        let present=(due+799)/800!=(due+count+799)/800
+        let visible=present && (due+count>elapsed || b.at+1==b.end || !started)
+        decode_frame(mut c,mut video,b.at,visible)?
+        if visible {
+            caption(b,mut c,b.at)
+            display_frame(host,mut b,c.pixels,c.canvas)?
+            shown+=1
+        } else if present { skipped+=1 }
+        if !started && visible {
+            require(StudioHost.speaker_start()!=0,"Cannot start preview audio")?
+            started=true
+        }
+        due+=count
+        // Pump input during long cuts without waiting on a display refresh per discarded frame.
+        if visible || std.sys.Clock.now()-last_turn>=33000000 {
+            if !turn(mut b,mut r) || b.job!=.None || b.seek || b.dirty || !b.playing { return }
+            last_turn=std.sys.Clock.now()
+        }
+        let wait_start=std.sys.Clock.now()
+        let lead=if b.at+1==b.end { 0u64 } else { 240u64 }
+        while started && played(sent)?+lead<due {
+            require(std.sys.Clock.now()-wait_start<1000000000,"Audio stalled. Mute to continue.")?
+            std.sys.Clock.sleep(std.time.millis(2))
+        }
+        if b.at+1>=b.end {
+            b.playing=false
+            b.note="Playback: $shown frames shown, $skipped skipped"
+            return
+        }
+        b.at+=1
+    }
+}
+
+fn preview(exe: str,mut b: Studio,mut r: ui.app.Runner<u64,Msg>)
+    needs { ui.WindowHost,StudioHost,std.sys.Process,std.sys.Clock } fails { Invalid,std.sys.IoError } {
+    b.dirty=false; b.seek=false
+    let c=composition(b,true)
+    let reader=decoder(exe,b,c,b.at)?
+    defer reader.abort()
+    if b.playing && b.has_audio && !b.muted {
+        if StudioHost.speaker_open()!=0 {
+            audible_preview(exe,mut b,mut r,mut c,mut reader)?
+            if r.is_open(1) { r.invalidate(1) }
+            return
+        }
+        b.muted=true
+        b.note="No output device. Preview muted."
+    }
+    let host=r.window_handle(1)
+    let first=b.at
+    let epoch=std.sys.Clock.now()
+    let skipped=0u64
+    let ticks=0.0f64
+    loop {
+        if b.effects is .None && b.look.speed==1 && b.playing && b.at>first {
+            let target=playback_index(first,b.at,b.end,std.sys.Clock.now()-epoch)
+            while b.at<target {
+                decode_frame(mut c,mut reader,b.at,false)?
+                b.at+=1; skipped+=1
+            }
+        }
+        let weight=effective_weight(b,b.at*1000/60)
+        let visible=!b.playing || weight>0.0
+        decode_frame(mut c,mut reader,b.at,visible)?
+        if visible {
+            caption(b,mut c,b.at)
+            display_frame(host,mut b,c.pixels,c.canvas)?
+        } else { skipped+=1 }
+        ticks+=weight
+        if !b.playing { break }
+        if visible || b.at%8==0 {
+            if !turn(mut b,mut r) || b.job!=.None || b.seek || b.dirty || !b.playing { break }
+        }
+        if b.at+1>=b.end {
+            b.playing=false
+            let presented=b.end-first-skipped
+            b.note="Playback: $presented frames shown, $skipped skipped"
+            break
+        }
+        b.at+=1
+        let due=if b.effects is .None && b.look.speed==1 { (b.at-first)*1000000000/60 } else { (ticks*1000000000.0/60.0).to_u64() }
+        let elapsed=std.sys.Clock.now()-epoch
+        if due>elapsed { std.sys.Clock.sleep(std.time.nanos(due-elapsed)) }
+    }
+    r.invalidate(1)
+}
+
+fn write_movie(mut b: Studio,mut r: ui.app.Runner<u64,Msg>,mut c: Composition,mut reader: std.sys.IoChild,mut writer: std.sys.IoChild)
+    needs { ui.WindowHost,StudioHost } fails { Invalid,std.sys.IoError } {
+    let credit=0.999999f64
+    let written=0u64
+    for i in b.first..b.end {
+        credit+=effective_weight(b,i*1000/60)
+        let copies=credit.to_u64()
+        credit-=copies.to_f64()
+        decode_frame(mut c,mut reader,i,copies>0)?
+        if copies>0 { caption(b,mut c,i) }
+        for _ in 0..copies { writer.write_all(c.pixels)?; written+=1 }
+        b.progress=(i+1-b.first)*100/(b.end-b.first)
+        if !b.headless && (i-b.first)%3==0 {
+            require(turn(mut b,mut r) && !b.cancel,"Export cancelled")?
+        }
+    }
+    require(written>0,"All frames trimmed")?
+}
+
+fn movie(exe: str,file: str,mut b: Studio,mut r: ui.app.Runner<u64,Msg>)
+    needs { ui.WindowHost,StudioHost,std.sys.Process,std.sys.Fs } fails { Invalid,std.sys.IoError } {
+    let ext=if b.gif { ".gif" } else { ".mp4" }
+    require(file.ends_with(ext),"Choose a $ext file")?
+    let pending="$file.partial$ext"
+    require(!std.sys.Fs.exists(file)? && !std.sys.Fs.exists(pending)?,"Choose a new output name")?
+    let audio=if b.has_audio && !b.gif { "$file.partial.flac" } else { "" }
+    if audio!="" {
+        require(!std.sys.Fs.exists(audio)?,"Partial audio already exists")?
+        retime_audio(exe,audio,mut b,mut r)?
+    }
+    let c=composition(b,false)
+    let reader=decoder(exe,b,c,b.first)?
+    let writer=try { encoder(exe,c.canvas,pending,60,audio)? } catch { e => { reader.abort(); fail e } }
+    try { write_movie(mut b,mut r,mut c,mut reader,mut writer)? } catch {
+        e => { reader.abort(); writer.abort(); fail e },
+    }
+    try { finish(move reader)? } catch { e => { writer.abort(); fail e } }
+    finish(move writer)?
+    require(!std.sys.Fs.exists(file)?,"Destination exists")?
+    std.sys.Fs.rename(pending,file)?
+    if audio!="" { std.sys.Fs.remove(audio)? }
+    b.note="Export complete"
+}
+
+fn live(v: Video,mut b: Studio,mut r: ui.app.Runner<u64,Msg>,mut gaps: Vec<Gap>,mut t: Timeline) -> (u64,u64)
+    needs { Windows,Source,std.sys.Clock,ui.WindowHost } fails { Invalid } {
+    let pixels=Vec.filled(v.w*v.h*4,0u8)
+    let epoch=std.sys.Clock.now()
+    let count=0u64
+    let repeats=0u64
+    let host=r.window_handle(1)
+    while !b.cancel && count<b.fps*86400 {
+        let tick=count*60/b.fps
+        let fresh=sample(epoch,tick,mut pixels,mut t,true)?
+        if count==0 && !fresh {
+            require(std.sys.Clock.now()-epoch<5000000000,"No frames available")?
+            std.sys.Clock.sleep(std.time.millis(2))
+            continue
+        }
+        if count==0 { epoch=std.sys.Clock.now() }
+        if b.audio>0 { require(Windows.audio_tick(if count==0 { 1 } else { 0 })!=0,"Audio device lost or disk full")? }
+        if !fresh { repeats+=1 }
+        send_frame(pixels)?
+        count+=1
+        b.progress=tick
+        if fresh { display_frame(host,mut b,pixels,v)? }
+        let open=turn(mut b,mut r)
+        // Account for the final write even if Stop arrived during this turn.
+        let due=catch_up(mut gaps,count,std.sys.Clock.now()-epoch,b.fps*86400,b.fps)
+        repeats+=due-count
+        count=due
+        if !open { break }
+    }
+    if b.audio>0 && count>0 {
+        // The last video frame spans one more tick. Drain buffered packets before closing.
+        let end=epoch+count*1000000000/b.fps
+        let now=std.sys.Clock.now()
+        if end>now { std.sys.Clock.sleep(std.time.nanos(end-now)) }
+        require(Windows.audio_tick(0)!=0,"Cannot finish audio capture")?
+    }
+    mark_idle(mut t,count*1000/b.fps)
+    (count,repeats)
+}
+
+fn record_studio(exe: str,path: str,mut b: Studio,mut r: ui.app.Runner<u64,Msg>)
+    needs { Windows,Source,std.sys.Process,std.sys.Clock,std.sys.Fs,ui.WindowHost }
+    fails { Invalid,std.sys.IoError,sql.Error } {
+    require(path.ends_with(".bf"),"Choose a .bf project")?
+    let stem=path[0..path.len()-3]
+    let pending="$stem.partial.mkv"
+    let sparse="$stem.sparse.partial.mkv"
+    let gaps: Vec<Gap> = []
+    require(!std.sys.Fs.exists(sparse)?,"Partial recording already exists")?
+    let source="$stem.source.mkv"
+    require(!std.sys.Fs.exists(path)? && !std.sys.Fs.exists(pending)? && !std.sys.Fs.exists(source)?,"Choose a new project name")?
+    require(b.target<b.targets.len(),"Select a capture source")?
+    b.progress=0
+    require(turn(mut b,mut r) && !b.cancel,"Capture cancelled")?
+    let dims=[0i32;2]
+    let status=Windows.open(b.targets[b.target].window,b.targets[b.target].display,if b.os_cursor { 1 } else { 0 },mut dims)
+    require(status>=0,"Capture unavailable ($status)")?
+    let t=Timeline {}
+    let v=Video { w: dims[0].to_u64(),h: dims[1].to_u64(),frames: 0 }
+    b.live_ratio=v.w.to_f32()/v.h.to_f32()
+    let repeats=0u64
+    {
+        defer Windows.close()
+        require(v.w<=8192 && v.h<=8192,"Studio supports sources up to 8192 pixels per side")?
+        defer Windows.audio_close()
+        if b.audio%2==1 { require(Windows.audio_open(0,"$stem.mic.pcm")!=0,"Microphone unavailable or file exists")? }
+        if b.audio>=2 { require(Windows.audio_open(1,"$stem.system.pcm")!=0,"System audio unavailable or file exists")? }
+        start_capture(exe,sparse,v,b.fps)?
+        defer { let _=Windows.rec_close(1) }
+        let (frames,dup)=live(v,mut b,mut r,mut gaps,mut t)?
+        Windows.audio_close()
+        finish_capture()?
+        v.frames=frames; repeats=dup
+    }
+    require(v.frames>0 && !std.sys.Fs.exists(source)?,"Capture incomplete")?
+    if gaps.is_empty() { std.sys.Fs.rename(sparse,pending)? }
+    else {
+        b.busy=.Export; b.progress=0; b.cancel=false
+        restore_ticks(exe,v,sparse,pending,gaps,mut b,mut r)?
+        std.sys.Fs.remove(sparse)?
+    }
+    if b.audio>0 { mux_audio(exe,stem,b.audio,v,b.fps)? }
+    else { std.sys.Fs.rename(pending,source)? }
+    let name=media_name(source)?
+    provide { sql.sqlite.Open(path,.{}) } {
+        save(v,t,name,repeats,b.os_cursor,b.fps)?
+        if b.audio>0 { sql.exec_script("CREATE TABLE audio(version INTEGER); INSERT INTO audio VALUES(1);")? }
+        load_project(mut b,path)?
+        b.look.hud=b.record_hud
+        store_edits(b)?
+    }
+}
